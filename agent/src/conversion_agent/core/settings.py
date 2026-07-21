@@ -19,13 +19,16 @@ class AppSettings:
     mapping_default_limit: int = 100
     mapping_max_limit: int = 500
     backend_retries: int = 2
+    codex_executable: Path | None = None
+    mapping_max_passes: int = 5
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str) or self.backend.strip().lower() not in {
             "anthropic",
             "bedrock",
+            "codex",
         }:
-            raise SettingsError("backend must be 'anthropic' or 'bedrock'")
+            raise SettingsError("backend must be 'anthropic', 'bedrock', or 'codex'")
         if not isinstance(self.model, str) or not self.model.strip():
             raise SettingsError("model must not be blank")
         object.__setattr__(self, "backend", self.backend.strip().lower())
@@ -44,6 +47,14 @@ class AppSettings:
             raise SettingsError("mapping_default_limit cannot exceed mapping_max_limit")
         if self.backend_retries < 0:
             raise SettingsError("backend_retries must be zero or greater")
+        if self.codex_executable is not None:
+            try:
+                codex_executable = Path(self.codex_executable).expanduser()
+            except TypeError as exc:
+                raise SettingsError("codex_executable must be a filesystem path") from exc
+            object.__setattr__(self, "codex_executable", codex_executable)
+        if not 1 <= self.mapping_max_passes <= 5:
+            raise SettingsError("mapping_max_passes must be between 1 and 5")
 
     @classmethod
     def from_sources(
@@ -71,6 +82,7 @@ class AppSettings:
                 ),
                 "mapping_max_limit": int(env.get("CONVERSION_AGENT_MAPPING_MAX_LIMIT", "500")),
                 "backend_retries": int(env.get("CONVERSION_AGENT_BACKEND_RETRIES", "2")),
+                "mapping_max_passes": int(env.get("CONVERSION_AGENT_MAPPING_MAX_PASSES", "5")),
             }
         except (TypeError, ValueError) as exc:
             raise SettingsError(f"Invalid integer setting: {exc}") from exc
@@ -80,5 +92,10 @@ class AppSettings:
             else None,
             backend=env.get("CONVERSION_AGENT_BACKEND", "anthropic"),
             model=env.get("CONVERSION_AGENT_MODEL", "claude-opus-4-8"),
+            codex_executable=(
+                Path(env["CONVERSION_AGENT_CODEX_EXECUTABLE"]).expanduser()
+                if env.get("CONVERSION_AGENT_CODEX_EXECUTABLE")
+                else None
+            ),
             **numeric,
         )

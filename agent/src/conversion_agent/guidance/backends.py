@@ -27,6 +27,8 @@ class AnthropicBackendFactory:
         self.settings = settings
 
     def create(self):
+        if self.settings.backend == "codex":
+            raise BackendError("The codex backend is supported only by conversion-map.")
         try:
             if self.settings.backend == "bedrock":
                 from anthropic import AnthropicBedrockMantle

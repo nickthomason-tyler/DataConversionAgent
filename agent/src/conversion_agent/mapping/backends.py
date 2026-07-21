@@ -1,16 +1,26 @@
-"""Provider-neutral structured mapping contracts and Anthropic implementation."""
+"""Provider-neutral structured mapping contracts and provider implementations."""
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Mapping
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Literal, Protocol
 
-from ..core.errors import WorkbookError
-from ..guidance.backends import run_with_retries
+from ..core.errors import BackendError, WorkbookError
+from ..core.settings import AppSettings
+from ..guidance.backends import AnthropicBackendFactory, run_with_retries
 
 MAX_CANDIDATES = 500
+MAX_CODEX_RESULT_BYTES = 4 * 1024 * 1024
+CODEX_APP_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
 
 
 @dataclass(frozen=True)
@@ -35,6 +45,10 @@ class StructuredMappingBackend(Protocol):
     batch_size: int
 
     def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]: ...
+
+
+class MappingBackendFactory(Protocol):
+    def create(self) -> StructuredMappingBackend: ...
 
 
 def _schema(candidates: tuple[str, ...]) -> dict[str, object]:
@@ -226,3 +240,232 @@ class AnthropicMappingBackend:
             retries=self.retries,
         )
         return validate_batch_result(response.parsed_output, request=request)
+
+
+def build_batch_prompt(request: MappingBatchRequest) -> str:
+    """Serialize one bounded mapping request for a structured CLI invocation."""
+    return (
+        "Map every source value to one candidate or null. Return only JSON matching the supplied "
+        "schema.\nRequest:\n"
+        + json.dumps(
+            {
+                "section": request.section_key,
+                "stage": request.stage,
+                "source_system": request.source_system,
+                "sources": request.sources,
+                "candidates": request.candidates,
+                "dependencies": request.dependencies,
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def _executable_failure(path: Path | None, reason: BaseException | None = None) -> BackendError:
+    detail = reason or FileNotFoundError(str(path) if path is not None else "codex")
+    error = BackendError(
+        "Codex executable is missing or not executable. Re-run with --debug for details."
+    )
+    error.__cause__ = detail
+    return error
+
+
+def _validate_codex_executable(path: Path) -> Path:
+    try:
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        if not os.access(path, os.X_OK):
+            raise PermissionError(str(path))
+    except OSError as exc:
+        raise _executable_failure(path, exc)
+    return path
+
+
+def discover_codex_executable(configured: Path | None) -> Path:
+    """Find and validate the Codex CLI using the documented precedence order."""
+    if configured is not None:
+        return _validate_codex_executable(configured)
+    if CODEX_APP_EXECUTABLE.exists():
+        return _validate_codex_executable(CODEX_APP_EXECUTABLE)
+    discovered = shutil.which("codex")
+    if discovered is not None:
+        return _validate_codex_executable(Path(discovered))
+    raise _executable_failure(None)
+
+
+class CodexMappingBackend:
+    """Structured mapping adapter for an isolated, read-only Codex CLI process."""
+
+    def __init__(
+        self,
+        executable: Path,
+        model_id: str,
+        *,
+        runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        timeout_seconds: int = 300,
+        batch_size: int = 250,
+        retries: int = 2,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.executable = _validate_codex_executable(executable)
+        self.model_id = model_id
+        self.runner = runner
+        self.timeout_seconds = timeout_seconds
+        self.batch_size = batch_size
+        self.retries = retries
+        self.sleep = sleep
+
+    def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
+        _validate_request(request, batch_size=self.batch_size)
+        prompt = build_batch_prompt(request)
+        for attempt in range(self.retries + 1):
+            try:
+                result = self._run_once(request, prompt)
+            except subprocess.TimeoutExpired as exc:
+                if attempt < self.retries:
+                    self.sleep(2**attempt)
+                    continue
+                raise BackendError(
+                    "Codex mapping request timed out. Re-run with --debug for details."
+                ) from exc
+            except FileNotFoundError as exc:
+                raise _executable_failure(self.executable, exc)
+            except OSError as exc:
+                raise BackendError(
+                    "Codex mapping process could not start. Re-run with --debug for details."
+                ) from exc
+
+            if result.returncode == 0:
+                return validate_batch_result(result.payload, request=request)
+
+            process_error = subprocess.CalledProcessError(
+                result.returncode,
+                result.argv,
+                output=result.stdout,
+                stderr=result.stderr,
+            )
+            if attempt < self.retries:
+                self.sleep(2**attempt)
+                continue
+            raise BackendError(
+                "Codex mapping process failed. Re-run with --debug for details."
+            ) from process_error
+        raise AssertionError("Codex retry loop exited unexpectedly")
+
+    def _run_once(self, request: MappingBatchRequest, prompt: str) -> _CodexProcessResult:
+        with TemporaryDirectory(prefix="conversion-agent-codex-") as temporary:
+            root = Path(temporary)
+            schema_path = root / "schema.json"
+            result_path = root / "result.json"
+            workspace = root / "workspace"
+            workspace.mkdir()
+            schema_path.write_text(
+                json.dumps(_schema(request.candidates)),
+                encoding="utf-8",
+            )
+            argv = [
+                str(self.executable),
+                "exec",
+                "--ephemeral",
+                "--ignore-rules",
+                "--ignore-user-config",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "--model",
+                self.model_id,
+                "--cd",
+                str(workspace),
+                "--output-schema",
+                str(schema_path),
+                "--output-last-message",
+                str(result_path),
+                "-",
+            ]
+            completed = self.runner(
+                argv,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=self.timeout_seconds,
+                shell=False,
+            )
+            if completed.returncode != 0:
+                return _CodexProcessResult(
+                    completed.returncode,
+                    argv,
+                    completed.stdout,
+                    completed.stderr,
+                    None,
+                )
+            payload = self._load_result_file(result_path)
+            return _CodexProcessResult(
+                completed.returncode,
+                argv,
+                completed.stdout,
+                completed.stderr,
+                payload,
+            )
+
+    @staticmethod
+    def _load_result_file(result_path: Path) -> object:
+        if not result_path.is_file():
+            missing_error = FileNotFoundError(str(result_path))
+            raise BackendError(
+                "Codex mapping process did not produce an output. Re-run with --debug for details."
+            ) from missing_error
+        try:
+            size = result_path.stat().st_size
+        except OSError as exc:
+            raise BackendError(
+                "Codex mapping process could not read its output. Re-run with --debug for details."
+            ) from exc
+        if size > MAX_CODEX_RESULT_BYTES:
+            size_error = ValueError(f"Codex result was {size} bytes")
+            raise BackendError(
+                "Codex mapping output exceeded the 4 MiB limit. Re-run with --debug for details."
+            ) from size_error
+        try:
+            return json.loads(result_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise BackendError(
+                "Codex mapping process returned invalid JSON. Re-run with --debug for details."
+            ) from exc
+        except OSError as exc:
+            raise BackendError(
+                "Codex mapping process could not read its output. Re-run with --debug for details."
+            ) from exc
+
+
+@dataclass(frozen=True)
+class _CodexProcessResult:
+    returncode: int
+    argv: list[str]
+    stdout: str
+    stderr: str
+    payload: object
+
+
+def create_mapping_backend(settings: AppSettings) -> StructuredMappingBackend:
+    """Create the configured mapping backend without leaking provider checks into services."""
+    if settings.backend == "codex":
+        return CodexMappingBackend(
+            discover_codex_executable(settings.codex_executable),
+            settings.model,
+            retries=settings.backend_retries,
+        )
+    provider = AnthropicBackendFactory(settings)
+    return AnthropicMappingBackend(
+        client=provider.create(),
+        model_id=provider.model_id,
+        retries=settings.backend_retries,
+    )
+
+
+@dataclass(frozen=True)
+class SettingsMappingBackendFactory:
+    settings: AppSettings
+
+    def create(self) -> StructuredMappingBackend:
+        return create_mapping_backend(self.settings)

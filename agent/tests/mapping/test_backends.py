@@ -1,12 +1,21 @@
+import json
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from conversion_agent.core.errors import WorkbookError
+from conversion_agent.core.errors import BackendError, WorkbookError
+from conversion_agent.core.settings import AppSettings
+from conversion_agent.mapping import backends
 from conversion_agent.mapping.backends import (
     AnthropicMappingBackend,
+    CodexMappingBackend,
     MappingBatchRequest,
     MappingDecision,
+    SettingsMappingBackendFactory,
+    _schema,
+    create_mapping_backend,
     validate_batch_result,
 )
 
@@ -29,6 +38,12 @@ def decision(source: str, match: str | None = "Allowed", confidence: object = 0.
         "confidence": confidence,
         "rationale": "bounded rationale",
     }
+
+
+def executable(path: Path) -> Path:
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.chmod(0o700)
+    return path
 
 
 def child_request(
@@ -112,3 +127,290 @@ def test_anthropic_adapter_returns_validated_decisions() -> None:
     )
     backend = AnthropicMappingBackend(client=client, model_id="test-model", retries=0)
     assert backend.map_batch(request("A"))[0].match == "Allowed"
+
+
+def test_codex_backend_uses_safe_structured_exec(tmp_path: Path) -> None:
+    seen: dict[str, object] = {}
+
+    def runner(argv, **kwargs):
+        seen.update(argv=argv, kwargs=kwargs)
+        schema_path = Path(argv[argv.index("--output-schema") + 1])
+        seen["schema"] = json.loads(schema_path.read_text(encoding="utf-8"))
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.write_text(json.dumps({"mappings": [decision("A")]}), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    codex = executable(tmp_path / "codex")
+    backend = CodexMappingBackend(
+        executable=codex,
+        model_id="gpt-5.6-sol",
+        runner=runner,
+        timeout_seconds=90,
+    )
+
+    assert backend.map_batch(request("A"))[0].match == "Allowed"
+    argv = seen["argv"]
+    assert argv[:2] == [str(codex), "exec"]
+    assert "--ephemeral" in argv
+    assert "--ignore-rules" in argv
+    assert "--ignore-user-config" in argv
+    assert ["--sandbox", "read-only"] == argv[argv.index("--sandbox") : argv.index("--sandbox") + 2]
+    assert ["--model", "gpt-5.6-sol"] == argv[argv.index("--model") : argv.index("--model") + 2]
+    assert argv[-1] == "-"
+    assert seen["schema"] == _schema(("Allowed", "Other"))
+    kwargs = seen["kwargs"]
+    assert kwargs["shell"] is False
+    assert kwargs["timeout"] == 90
+    assert kwargs["text"] is True
+    assert kwargs["capture_output"] is True
+    assert kwargs["check"] is False
+    assert "Permits::Type" in kwargs["input"]
+    assert "A" in kwargs["input"]
+
+
+def test_codex_backend_redacts_timeout_and_process_details(tmp_path: Path) -> None:
+    attempts = 0
+
+    def timeout(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise subprocess.TimeoutExpired(args[0], 90, stderr="sensitive prompt")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=timeout,
+        retries=0,
+    )
+    with pytest.raises(BackendError, match="Codex mapping request timed out") as caught:
+        backend.map_batch(request("secret source"))
+    assert attempts == 1
+    assert "secret source" not in str(caught.value)
+    assert "sensitive" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_codex_backend_retries_nonzero_exit_exactly_then_succeeds(tmp_path: Path) -> None:
+    attempts = 0
+    waits: list[float] = []
+
+    def runner(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            return subprocess.CompletedProcess(
+                argv, 9, stdout="sensitive stdout", stderr="sensitive stderr"
+            )
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.write_text(json.dumps({"mappings": [decision("A")]}), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=2,
+        sleep=waits.append,
+    )
+
+    assert backend.map_batch(request("A"))[0].match == "Allowed"
+    assert attempts == 3
+    assert waits == [1, 2]
+
+
+def test_codex_backend_exhausted_process_failure_is_redacted(tmp_path: Path) -> None:
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 7, stdout="private", stderr="secret source")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=0,
+    )
+
+    with pytest.raises(BackendError, match="Codex mapping process failed") as caught:
+        backend.map_batch(request("secret source"))
+    assert "secret source" not in str(caught.value)
+    assert "private" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, subprocess.CalledProcessError)
+
+
+def test_codex_backend_translates_launch_oserror_without_retry(tmp_path: Path) -> None:
+    attempts = 0
+
+    def runner(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise OSError("sensitive launch detail")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=2,
+    )
+
+    with pytest.raises(BackendError, match="could not start") as caught:
+        backend.map_batch(request("secret source"))
+    assert attempts == 1
+    assert "secret source" not in str(caught.value)
+    assert "sensitive" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize(
+    ("result_mode", "message"),
+    [
+        ("missing", "did not produce an output"),
+        ("oversize", "exceeded the 4 MiB limit"),
+        ("invalid", "returned invalid JSON"),
+    ],
+)
+def test_codex_backend_does_not_retry_invalid_result_files(
+    tmp_path: Path, result_mode: str, message: str
+) -> None:
+    attempts = 0
+
+    def runner(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        if result_mode == "oversize":
+            with output.open("wb") as stream:
+                stream.truncate(4 * 1024 * 1024 + 1)
+        elif result_mode == "invalid":
+            output.write_text("{not json", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=2,
+    )
+
+    with pytest.raises(BackendError, match=message):
+        backend.map_batch(request("A"))
+    assert attempts == 1
+
+
+def test_codex_backend_does_not_retry_local_result_validation(tmp_path: Path) -> None:
+    attempts = 0
+
+    def runner(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.write_text(
+            json.dumps({"mappings": [decision("A", match="not a candidate")]}),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=2,
+    )
+
+    with pytest.raises(WorkbookError, match="Invalid model proposal batch"):
+        backend.map_batch(request("A"))
+    assert attempts == 1
+
+
+def test_codex_backend_translates_result_file_io_error_without_retry(
+    monkeypatch, tmp_path: Path
+) -> None:
+    attempts = 0
+
+    def runner(argv, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.write_text(json.dumps({"mappings": [decision("A")]}), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def fail_to_read(path: Path, *args, **kwargs):
+        raise OSError("sensitive output detail")
+
+    monkeypatch.setattr(Path, "read_text", fail_to_read)
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=runner,
+        retries=2,
+    )
+
+    with pytest.raises(BackendError, match="could not read its output") as caught:
+        backend.map_batch(request("secret source"))
+    assert attempts == 1
+    assert "secret source" not in str(caught.value)
+    assert "sensitive" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "nonexecutable"])
+def test_codex_backend_rejects_invalid_executable_before_runner(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "codex"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "nonexecutable":
+        path.write_text("not executable", encoding="utf-8")
+
+    with pytest.raises(BackendError, match="Codex executable"):
+        CodexMappingBackend(path, "gpt-5.6-sol", runner=lambda *_args, **_kwargs: pytest.fail())
+
+
+def test_codex_executable_discovery_order_and_missing_error(monkeypatch, tmp_path: Path) -> None:
+    configured = executable(tmp_path / "configured-codex")
+    app = executable(tmp_path / "app-codex")
+    on_path = executable(tmp_path / "path-codex")
+    monkeypatch.setattr(backends, "CODEX_APP_EXECUTABLE", app)
+    monkeypatch.setattr(backends.shutil, "which", lambda _: str(on_path))
+
+    assert backends.discover_codex_executable(configured) == configured
+    assert backends.discover_codex_executable(None) == app
+    app.unlink()
+    assert backends.discover_codex_executable(None) == on_path
+    on_path.unlink()
+    with pytest.raises(BackendError, match="Codex executable"):
+        backends.discover_codex_executable(None)
+
+
+def test_mapping_backend_factory_builds_codex_with_settings(tmp_path: Path) -> None:
+    codex = executable(tmp_path / "codex")
+    settings = AppSettings(
+        projects_root=tmp_path,
+        backend="codex",
+        model="gpt-5.6-sol",
+        codex_executable=codex,
+        backend_retries=4,
+    )
+
+    backend = create_mapping_backend(settings)
+
+    assert isinstance(backend, CodexMappingBackend)
+    assert backend.model_id == "gpt-5.6-sol"
+    assert backend.retries == 4
+    assert SettingsMappingBackendFactory(settings).create().__class__ is CodexMappingBackend
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected_model"),
+    [("anthropic", "claude-opus-4-8"), ("bedrock", "anthropic.claude-opus-4-8")],
+)
+def test_mapping_backend_factory_preserves_anthropic_and_bedrock(
+    monkeypatch, tmp_path: Path, provider: str, expected_model: str
+) -> None:
+    client = object()
+    monkeypatch.setattr(backends.AnthropicBackendFactory, "create", lambda self: client)
+    settings = AppSettings(projects_root=tmp_path, backend=provider)
+
+    backend = create_mapping_backend(settings)
+
+    assert isinstance(backend, AnthropicMappingBackend)
+    assert backend.client is client
+    assert backend.model_id == expected_model
+    assert backend.retries == settings.backend_retries
