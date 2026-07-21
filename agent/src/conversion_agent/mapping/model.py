@@ -71,6 +71,24 @@ class CrosswalkWorkbook:
 
 
 @dataclass(frozen=True)
+class PassReport:
+    number: int
+    resolved_cells: int
+    completed_rows: int
+    deferred_rows: int
+    backend_requests: int
+
+
+@dataclass(frozen=True)
+class ResolutionSummary:
+    passes: tuple[PassReport, ...]
+    fully_mapped_rows: int
+    partially_mapped_rows: int
+    unresolved_rows: int
+    stopped_early: bool
+
+
+@dataclass(frozen=True)
 class WriteReport:
     """Verified write-back totals, with legacy row-count accessors."""
 

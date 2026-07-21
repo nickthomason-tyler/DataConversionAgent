@@ -1,5 +1,39 @@
+import pytest
+
+from conversion_agent.core.errors import WorkbookError
+from conversion_agent.mapping.backends import MappingBatchRequest, MappingDecision
 from conversion_agent.mapping.match import DeterministicPart, resolve_row_parts
-from conversion_agent.mapping.model import Section, SourceRow
+from conversion_agent.mapping.model import CrosswalkWorkbook, PassReport, Section, SourceRow
+from conversion_agent.mapping.resolution import ResolutionEngine, _format_confidence
+
+
+def single_section(*sources: str) -> Section:
+    return Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2],
+        notes_col=3,
+        header_row=1,
+        rows=[SourceRow(index + 2, (source,), ("",)) for index, source in enumerate(sources)],
+        dest_lists=[["Allowed", "Other"]],
+    )
+
+
+def workbook(*sections: Section) -> CrosswalkWorkbook:
+    return CrosswalkWorkbook("input.xlsx", {"modules": {}}, list(sections))
+
+
+class FakeBackend:
+    batch_size = 250
+
+    def __init__(self, responses: list[tuple[MappingDecision, ...]]) -> None:
+        self.responses = iter(responses)
+        self.requests: list[MappingBatchRequest] = []
+
+    def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
+        self.requests.append(request)
+        return next(self.responses)
 
 
 def cascading_section(source: str = "Legacy permit") -> tuple[Section, SourceRow]:
@@ -52,3 +86,197 @@ def test_deterministic_resolution_exposes_a_single_destination_match() -> None:
     )
 
     assert resolve_row_parts(section, row) == (DeterministicPart("Building", "exact", 1.0),)
+
+
+def test_accepts_fifty_percent_and_explains_below_threshold() -> None:
+    section = single_section("A", "B")
+    backend = FakeBackend(
+        [
+            (
+                MappingDecision("A", "Allowed", 0.50, "semantic match"),
+                MappingDecision("B", "Other", 0.49999, "too ambiguous"),
+            )
+        ]
+    )
+
+    summary = ResolutionEngine(backend, max_passes=5).resolve(workbook(section), None)
+
+    assert section.proposals[2].dest == ("Allowed",)
+    assert section.proposals[2].note == "mapped (50%): semantic match"
+    assert section.proposals[3].dest == ("",)
+    assert section.proposals[3].note == "unmapped (49.999%): too ambiguous"
+    assert summary.unresolved_rows == 1
+
+
+def test_confidence_formatting_does_not_round_rejected_values_to_threshold() -> None:
+    assert _format_confidence(0.49999) == "49.999%"
+    assert _format_confidence(0.50) == "50%"
+    assert _format_confidence(0.80) == "80%"
+
+
+def test_parent_resolves_on_pass_one_and_child_on_pass_two() -> None:
+    section, _ = cascading_section("Legacy permit")
+    backend = FakeBackend(
+        [
+            (MappingDecision("Legacy permit", "Building", 0.8, "building permit"),),
+            (MappingDecision("Legacy permit", "Commercial", 0.7, "commercial qualifier"),),
+        ]
+    )
+
+    summary = ResolutionEngine(backend, max_passes=5).resolve(workbook(section), None)
+
+    assert [report.number for report in summary.passes] == [1, 2, 3]
+    assert [report.completed_rows for report in summary.passes] == [0, 1, 0]
+    assert [report.deferred_rows for report in summary.passes] == [1, 0, 0]
+    assert backend.requests[0].stage == "parent"
+    assert backend.requests[1].stage == "child"
+    assert backend.requests[1].candidates == ("Commercial", "Residential")
+    assert section.proposals[3].dest == ("Building", "Commercial")
+    assert section.proposals[3].method == "llm"
+    assert section.proposals[3].confidence == 0.7
+    assert section.proposals[3].note == "mapped (70%): commercial qualifier"
+
+
+def test_accepted_parent_is_written_when_child_stays_low() -> None:
+    section, _ = cascading_section("Legacy permit")
+    backend = FakeBackend(
+        [
+            (MappingDecision("Legacy permit", "Building", 0.8, "building permit"),),
+            (MappingDecision("Legacy permit", "Commercial", 0.4, "qualifier unclear"),),
+        ]
+    )
+
+    ResolutionEngine(backend, max_passes=5).resolve(workbook(section), None)
+
+    assert section.proposals[3].dest == ("Building", "")
+    assert section.proposals[3].note == (
+        "parent mapped (80%); child unmapped (40%): qualifier unclear"
+    )
+
+
+def test_stops_after_a_complete_pass_with_no_progress() -> None:
+    section = single_section("A")
+    backend = FakeBackend([(MappingDecision("A", None, 0.2, "no faithful candidate"),)])
+
+    summary = ResolutionEngine(backend, max_passes=5).resolve(workbook(section), None)
+
+    assert len(summary.passes) == 1
+    assert summary.stopped_early is True
+
+
+def test_never_exceeds_five_passes_when_each_pass_reports_progress(monkeypatch) -> None:
+    engine = ResolutionEngine(FakeBackend([]), max_passes=5)
+    invocations: list[int] = []
+
+    def always_progress(_states, _model, _source_system, number: int) -> PassReport:
+        invocations.append(number)
+        return PassReport(number, 1, 0, 1, 0)
+
+    monkeypatch.setattr(engine, "_run_pass", always_progress)
+
+    summary = engine.resolve(workbook(single_section("A")), None)
+
+    assert [report.number for report in summary.passes] == [1, 2, 3, 4, 5]
+    assert invocations == [1, 2, 3, 4, 5]
+    assert summary.stopped_early is False
+
+
+@pytest.mark.parametrize("max_passes", [0, 6])
+def test_rejects_pass_limits_outside_the_hard_cap(max_passes: int) -> None:
+    with pytest.raises(ValueError, match="between 1 and 5"):
+        ResolutionEngine(FakeBackend([]), max_passes=max_passes)
+
+
+def test_parent_only_result_explains_unattempted_child() -> None:
+    section, _ = cascading_section("Legacy permit")
+    backend = FakeBackend([(MappingDecision("Legacy permit", "Building", 0.8, "building permit"),)])
+
+    summary = ResolutionEngine(backend, max_passes=1).resolve(workbook(section), None)
+
+    assert len(summary.passes) == 1
+    assert summary.partially_mapped_rows == 1
+    assert section.proposals[3].dest == ("Building", "")
+    assert section.proposals[3].note == (
+        "parent mapped (80%); child unmapped (80%): requires parent destination first"
+    )
+
+
+def test_invalid_batch_is_rejected_before_any_state_mutation() -> None:
+    model = workbook(single_section("A", "B"))
+    backend = FakeBackend(
+        [
+            (
+                MappingDecision("A", "Allowed", 0.8, "valid first item"),
+                MappingDecision("B", "Not configured", 0.8, "invalid second item"),
+            )
+        ]
+    )
+    engine = ResolutionEngine(backend)
+    states = engine._seed_states(model)
+
+    with pytest.raises(WorkbookError, match="not in the bounded candidate list"):
+        engine._run_pass(states, model, None, 1)
+
+    assert all(state.accepted == [None] for state in states)
+    assert all(state.decisions == [None] for state in states)
+    assert all(state.attempted == [False] for state in states)
+
+
+def test_groups_by_context_splits_batches_and_does_not_resend_unchanged_rows() -> None:
+    section = single_section("A", "B", "C")
+    backend = FakeBackend(
+        [
+            (
+                MappingDecision("A", "Allowed", 0.9, "allowed"),
+                MappingDecision("B", None, 0.2, "no match"),
+            ),
+            (MappingDecision("C", "Other", 0.9, "other"),),
+        ]
+    )
+    backend.batch_size = 2
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), "Legacy")
+
+    assert [request.sources for request in backend.requests] == [("A", "B"), ("C",)]
+    assert all(request.source_system == "Legacy" for request in backend.requests)
+    assert [report.backend_requests for report in summary.passes] == [2, 0]
+    assert [report.resolved_cells for report in summary.passes] == [2, 0]
+
+
+def test_seeds_deterministic_values_and_leaves_human_rows_untouched() -> None:
+    section = single_section("Allowed", "Legacy")
+    section.rows[1].existing = ("Human choice",)
+
+    summary = ResolutionEngine(FakeBackend([])).resolve(workbook(section), None)
+
+    assert section.proposals[2].dest == ("Allowed",)
+    assert section.proposals[2].method == "exact"
+    assert section.proposals[2].note == "mapped (100%): deterministic exact match"
+    assert 3 not in section.proposals
+    assert summary.fully_mapped_rows == 1
+    assert summary.unresolved_rows == 0
+
+
+def test_bounds_model_rationale_to_180_characters() -> None:
+    section = single_section("A")
+    backend = FakeBackend([(MappingDecision("A", "Allowed", 0.9, "x" * 200),)])
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert section.proposals[2].note == f"mapped (90%): {'x' * 180}"
+
+
+def test_deterministic_parent_makes_child_eligible_on_first_model_pass() -> None:
+    section, row = cascading_section()
+    row.values = ("Building", "Unknown")
+    backend = FakeBackend(
+        [(MappingDecision("Building | Unknown", "Commercial", 0.7, "qualifier"),)]
+    )
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [request.stage for request in backend.requests] == ["child"]
+    assert backend.requests[0].dependencies == {"Building | Unknown": "Building"}
+    assert [report.resolved_cells for report in summary.passes] == [1, 0]
+    assert section.proposals[3].dest == ("Building", "Commercial")
+    assert section.proposals[3].method == "llm"

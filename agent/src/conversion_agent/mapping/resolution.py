@@ -1,0 +1,254 @@
+"""Dependency-aware deterministic and structured-model mapping resolution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from .backends import (
+    MappingBatchRequest,
+    MappingDecision,
+    StructuredMappingBackend,
+    validate_batch_result,
+)
+from .match import DeterministicPart, resolve_row_parts
+from .model import (
+    CrosswalkWorkbook,
+    PassReport,
+    Proposal,
+    ResolutionSummary,
+    Section,
+    SourceRow,
+)
+
+MIN_CONFIDENCE = 0.50
+MAX_RATIONALE_LENGTH = 180
+_Stage = Literal["single", "parent", "child"]
+
+
+@dataclass
+class _RowState:
+    section: Section
+    row: SourceRow
+    accepted: list[DeterministicPart | MappingDecision | None]
+    decisions: list[MappingDecision | None]
+    attempted: list[bool]
+    last_child_parent: str | None = None
+
+
+def _accepted_value(part: DeterministicPart | MappingDecision | None) -> str | None:
+    if isinstance(part, DeterministicPart):
+        return part.value
+    if isinstance(part, MappingDecision):
+        return part.match
+    return None
+
+
+def _format_confidence(confidence: float) -> str:
+    """Render useful precision without making a rejected score appear accepted."""
+    rendered = f"{confidence * 100:.3f}"
+    if confidence < MIN_CONFIDENCE and float(rendered) >= MIN_CONFIDENCE * 100:
+        rendered = "49.999"
+    return f"{rendered.rstrip('0').rstrip('.')}%"
+
+
+def _source(row: SourceRow) -> str:
+    return " | ".join(value for value in row.values if value)
+
+
+def _validated_decisions(
+    result: tuple[MappingDecision, ...], request: MappingBatchRequest
+) -> tuple[MappingDecision, ...]:
+    payload = {
+        "mappings": [
+            {
+                "source": decision.source,
+                "match": decision.match,
+                "confidence": decision.confidence,
+                "rationale": decision.rationale,
+            }
+            for decision in result
+        ]
+    }
+    return validate_batch_result(payload, request=request)
+
+
+class ResolutionEngine:
+    def __init__(self, backend: StructuredMappingBackend, *, max_passes: int = 5) -> None:
+        if not 1 <= max_passes <= 5:
+            raise ValueError("max_passes must be between 1 and 5")
+        self.backend = backend
+        self.max_passes = max_passes
+
+    def resolve(self, model: CrosswalkWorkbook, source_system: str | None) -> ResolutionSummary:
+        states = self._seed_states(model)
+        reports: list[PassReport] = []
+
+        for number in range(1, self.max_passes + 1):
+            report = self._run_pass(states, model, source_system, number)
+            reports.append(report)
+            if report.resolved_cells == 0:
+                break
+
+        self._finalize(states)
+        fully_mapped = sum(all(part is not None for part in state.accepted) for state in states)
+        partially_mapped = sum(
+            any(part is not None for part in state.accepted)
+            and any(part is None for part in state.accepted)
+            for state in states
+        )
+        unresolved = sum(all(part is None for part in state.accepted) for state in states)
+        return ResolutionSummary(
+            tuple(reports),
+            fully_mapped,
+            partially_mapped,
+            unresolved,
+            len(reports) < self.max_passes,
+        )
+
+    def _run_pass(
+        self,
+        states: list[_RowState],
+        model: CrosswalkWorkbook,
+        source_system: str | None,
+        number: int,
+    ) -> PassReport:
+        snapshot = {id(state): tuple(state.accepted) for state in states}
+        resolved_cells = 0
+        requests = 0
+        for section in model.sections:
+            groups: dict[
+                tuple[_Stage, tuple[str, ...]],
+                list[tuple[_RowState, int, str | None]],
+            ] = {}
+            for state in states:
+                if state.section is not section:
+                    continue
+                before = snapshot[id(state)]
+                if len(before) == 1:
+                    if before[0] is None and not state.attempted[0]:
+                        key: tuple[_Stage, tuple[str, ...]] = (
+                            "single",
+                            tuple(section.dest_lists[0]),
+                        )
+                        groups.setdefault(key, []).append((state, 0, None))
+                    continue
+                parent = _accepted_value(before[0])
+                if parent is None:
+                    if before[0] is None and not state.attempted[0]:
+                        key = ("parent", tuple(section.dest_lists[0]))
+                        groups.setdefault(key, []).append((state, 0, None))
+                    continue
+                if before[1] is not None or state.last_child_parent == parent:
+                    continue
+                candidates = tuple(section.cascade.get(parent) or section.dest_lists[1])
+                key = ("child", candidates)
+                groups.setdefault(key, []).append((state, 1, parent))
+
+            for (stage, candidates), pending in groups.items():
+                for start in range(0, len(pending), self.backend.batch_size):
+                    batch = pending[start : start + self.backend.batch_size]
+                    request = MappingBatchRequest(
+                        section_key=section.key,
+                        stage=stage,
+                        sources=tuple(_source(state.row) for state, _, _ in batch),
+                        candidates=candidates,
+                        source_system=source_system,
+                        dependencies={
+                            _source(state.row): parent
+                            for state, _, parent in batch
+                            if parent is not None
+                        },
+                    )
+                    decisions = _validated_decisions(self.backend.map_batch(request), request)
+                    requests += 1
+                    by_source = {decision.source: decision for decision in decisions}
+                    for state, part_index, parent in batch:
+                        decision = by_source[_source(state.row)]
+                        state.decisions[part_index] = decision
+                        state.attempted[part_index] = True
+                        if parent is not None:
+                            state.last_child_parent = parent
+                        if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
+                            state.accepted[part_index] = decision
+                            resolved_cells += 1
+
+        completed = sum(
+            not all(part is not None for part in snapshot[id(state)])
+            and all(part is not None for part in state.accepted)
+            for state in states
+        )
+        deferred = sum(any(part is None for part in state.accepted) for state in states)
+        return PassReport(number, resolved_cells, completed, deferred, requests)
+
+    @staticmethod
+    def _seed_states(model: CrosswalkWorkbook) -> list[_RowState]:
+        states: list[_RowState] = []
+        for section in model.sections:
+            for row in section.rows:
+                if any(value.strip() for value in row.existing):
+                    continue
+                deterministic: list[DeterministicPart | MappingDecision | None] = list(
+                    resolve_row_parts(section, row)
+                )
+                states.append(
+                    _RowState(
+                        section,
+                        row,
+                        deterministic,
+                        [None] * len(deterministic),
+                        [False] * len(deterministic),
+                    )
+                )
+        return states
+
+    @staticmethod
+    def _finalize(states: list[_RowState]) -> None:
+        for state in states:
+            destinations = tuple(_accepted_value(part) or "" for part in state.accepted)
+            model_decisions = [decision for decision in state.decisions if decision is not None]
+            deterministic = [part for part in state.accepted if isinstance(part, DeterministicPart)]
+            if model_decisions:
+                method = "llm"
+            else:
+                methods = [part.method for part in deterministic]
+                method = methods[0] if len(set(methods)) == 1 else "+".join(methods)
+
+            if all(state.accepted):
+                accepted_confidences = [part.confidence for part in state.accepted if part]
+                confidence = min(accepted_confidences)
+                if model_decisions:
+                    explanation = min(model_decisions, key=lambda item: item.confidence)
+                    rationale = explanation.rationale[:MAX_RATIONALE_LENGTH]
+                    note = f"mapped ({_format_confidence(confidence)}): {rationale}"
+                else:
+                    note = f"mapped (100%): deterministic {method} match"
+            elif len(state.accepted) == 2 and state.accepted[0] is not None:
+                parent = state.accepted[0]
+                parent_confidence = parent.confidence
+                child_decision = state.decisions[1]
+                if child_decision is None:
+                    child_confidence = state.decisions[0].confidence if state.decisions[0] else 1.0
+                    reason = "requires parent destination first"
+                else:
+                    child_confidence = child_decision.confidence
+                    reason = child_decision.rationale[:MAX_RATIONALE_LENGTH]
+                confidence = min(parent_confidence, child_confidence)
+                note = (
+                    f"parent mapped ({_format_confidence(parent_confidence)}); "
+                    f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
+                )
+            else:
+                decision = next((item for item in state.decisions if item is not None), None)
+                confidence = decision.confidence if decision is not None else 0.0
+                rationale = (
+                    decision.rationale[:MAX_RATIONALE_LENGTH]
+                    if decision is not None
+                    else "no faithful candidate"
+                )
+                if len(state.accepted) == 2 and state.decisions[1] is None:
+                    rationale = f"requires parent destination first; {rationale}"
+                note = f"unmapped ({_format_confidence(confidence)}): {rationale}"
+            state.section.proposals[state.row.row_idx] = Proposal(
+                dest=destinations, method=method, confidence=confidence, note=note
+            )

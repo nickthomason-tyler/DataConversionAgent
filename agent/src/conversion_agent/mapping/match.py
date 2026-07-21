@@ -181,6 +181,7 @@ def resolve_row_parts(
 
     parent_part = DeterministicPart(*parent)
     pool = section.cascade.get(parent_part.value) or section.dest_lists[1]
+    child: tuple[str, str] | None
     if len(pool) == 1:
         child = (pool[0], "cascade-single")
     else:
