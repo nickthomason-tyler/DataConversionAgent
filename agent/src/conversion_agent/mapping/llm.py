@@ -8,20 +8,15 @@ proposed. Requires ANTHROPIC_API_KEY (or an `ant auth login` profile).
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
-from typing import Any
-
 import anthropic
 
 from .. import backend
 from ..core.errors import WorkbookError
-from ..guidance.backends import run_with_retries
+from .backends import AnthropicMappingBackend, MappingBatchRequest
 from .model import Proposal, Section
 
 BATCH = 40
 MAX_BATCH = 40
-MAX_CANDIDATES = 500
 MIN_CONFIDENCE = 0.5  # below this we leave the row for a human
 
 
@@ -38,113 +33,6 @@ Rules:
 """
 
 
-def _schema(candidates: list[str]) -> dict:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["mappings"],
-        "properties": {
-            "mappings": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["source", "match", "confidence", "rationale"],
-                    "properties": {
-                        "source": {"type": "string"},
-                        "match": {
-                            "anyOf": [
-                                {"type": "string", "enum": candidates},
-                                {"type": "null"},
-                            ],
-                            "description": "Chosen destination value, or null for no_good_match",
-                        },
-                        "confidence": {"type": "number"},
-                        "rationale": {"type": "string"},
-                    },
-                },
-            }
-        },
-    }
-
-
-def _as_mapping(value: object) -> Mapping[str, Any] | None:
-    if isinstance(value, Mapping):
-        return value
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        dumped = model_dump()
-        return dumped if isinstance(dumped, Mapping) else None
-    return None
-
-
-def _validate_batch_result(
-    result: object,
-    *,
-    expected_sources: list[str],
-    candidates: list[str],
-    section_key: str,
-) -> list[Mapping[str, Any]]:
-    """Validate one complete backend response without mutating the section."""
-    document = _as_mapping(result)
-    if document is None or set(document) != {"mappings"}:
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: expected a mappings object"
-        )
-    mappings = document["mappings"]
-    if not isinstance(mappings, list) or len(mappings) != len(expected_sources):
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: expected exactly "
-            f"{len(expected_sources)} mappings"
-        )
-
-    validated: list[Mapping[str, Any]] = []
-    sources: list[str] = []
-    required = {"source", "match", "confidence", "rationale"}
-    for index, item in enumerate(mappings):
-        mapping = _as_mapping(item)
-        if mapping is None or set(mapping) != required:
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: mapping {index} has "
-                "invalid fields"
-            )
-        source = mapping["source"]
-        match = mapping["match"]
-        confidence = mapping["confidence"]
-        rationale = mapping["rationale"]
-        if not isinstance(source, str):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: source must be text"
-            )
-        if match is not None and (not isinstance(match, str) or match not in candidates):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: destination {match!r} "
-                "is not in the bounded candidate list"
-            )
-        if (
-            isinstance(confidence, bool)
-            or not isinstance(confidence, (int, float))
-            or not math.isfinite(float(confidence))
-            or not 0 <= float(confidence) <= 1
-        ):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: confidence must be in [0, 1]"
-            )
-        if not isinstance(rationale, str):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: rationale must be text"
-            )
-        sources.append(source)
-        validated.append(mapping)
-
-    if len(set(sources)) != len(sources) or set(sources) != set(expected_sources):
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: response sources must be "
-            "the exact unique pending sources"
-        )
-    return validated
-
-
 def run(
     section: Section,
     client: anthropic.Anthropic | None = None,
@@ -157,10 +45,6 @@ def run(
     if not section.dest_lists or len(section.dst_cols) != 1:
         return  # multi-column sections need the two-stage flow; see cli notes
     candidates = section.dest_lists[0]
-    if len(candidates) > MAX_CANDIDATES:
-        raise WorkbookError(
-            f"Section {section.key} exceeds the model candidate limit of {MAX_CANDIDATES}"
-        )
     if not candidates or any(not isinstance(candidate, str) for candidate in candidates):
         raise WorkbookError(f"Section {section.key} has an invalid model candidate list")
     if not 1 <= BATCH <= MAX_BATCH:
@@ -175,47 +59,36 @@ def run(
 
     client = client or backend.make_client()
     model_id = model_id or backend.model_id()
+    mapping_backend = AnthropicMappingBackend(
+        client=client,
+        model_id=model_id,
+        retries=retries,
+        batch_size=BATCH,
+    )
     staged: dict[int, Proposal] = {}
     for start in range(0, len(pending), BATCH):
         batch = pending[start : start + BATCH]
         sources = pending_sources[start : start + BATCH]
-        response = run_with_retries(
-            lambda: client.messages.parse(
-                model=model_id,
-                max_tokens=16000,
-                system=build_system_prompt(source_system),
-                output_config={"format": {"type": "json_schema", "schema": _schema(candidates)}},
-                messages=[
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Section: {section.key}\n"
-                            f"Candidate destination values:\n"
-                            + "\n".join(f"- {c}" for c in candidates)
-                            + "\n\nMap each legacy value (return one entry per value, in order):\n"
-                            + "\n".join(f"- {s}" for s in sources)
-                        ),
-                    }
-                ],
-            ),
-            retries=retries,
+        decisions = mapping_backend.map_batch(
+            MappingBatchRequest(
+                section_key=section.key,
+                stage="single",
+                sources=tuple(sources),
+                candidates=tuple(candidates),
+                source_system=source_system,
+                dependencies={},
+            )
         )
-        mappings = _validate_batch_result(
-            response.parsed_output,
-            expected_sources=sources,
-            candidates=candidates,
-            section_key=section.key,
-        )
-        by_source = {mapping["source"]: mapping for mapping in mappings}
+        by_source = {decision.source: decision for decision in decisions}
         for row, source in zip(batch, sources):
-            m = by_source.get(source)
-            if m is None or m["match"] is None or float(m["confidence"]) < MIN_CONFIDENCE:
+            decision = by_source.get(source)
+            if decision is None or decision.match is None or decision.confidence < MIN_CONFIDENCE:
                 continue
-            confidence = float(m["confidence"])
+            confidence = decision.confidence
             staged[row.row_idx] = Proposal(
-                dest=(m["match"],),
+                dest=(decision.match,),
                 method="llm",
                 confidence=confidence,
-                note=f"proposed ({confidence:.0%}): {m['rationale'][:160]}",
+                note=f"proposed ({confidence:.0%}): {decision.rationale[:160]}",
             )
     section.proposals.update(staged)
