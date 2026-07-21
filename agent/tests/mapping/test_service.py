@@ -4,10 +4,19 @@ from types import SimpleNamespace
 import pytest
 
 from conversion_agent.core.errors import WorkbookError
-from conversion_agent.mapping import service
 from conversion_agent.mapping import llm
+from conversion_agent.mapping import service
+from conversion_agent.mapping.backends import MappingBatchRequest, MappingDecision
 from conversion_agent.mapping.llm import build_system_prompt
-from conversion_agent.mapping.model import CrosswalkWorkbook, Section, SourceRow, WriteReport
+from conversion_agent.mapping.model import (
+    CrosswalkWorkbook,
+    PassReport,
+    Proposal,
+    ResolutionSummary,
+    Section,
+    SourceRow,
+    WriteReport,
+)
 
 
 def test_model_prompt_is_source_neutral_without_project() -> None:
@@ -54,7 +63,7 @@ def test_deterministic_run_does_not_create_a_model_client(monkeypatch, tmp_path)
     assert report.model_proposed == 0
 
 
-def test_model_run_receives_the_selected_project_source_system(monkeypatch, tmp_path) -> None:
+def test_service_runs_backend_neutral_resolver_and_reports_passes(monkeypatch, tmp_path) -> None:
     model = CrosswalkWorkbook(
         path="input.xlsx",
         spec={"modules": {}},
@@ -71,32 +80,88 @@ def test_model_run_receives_the_selected_project_source_system(monkeypatch, tmp_
             )
         ],
     )
-    client = object()
-    seen: list[dict[str, object]] = []
-    backend_factory = SimpleNamespace(
-        create=lambda: client,
-        model_id="test-model",
-        settings=SimpleNamespace(backend_retries=2),
-    )
+
+    class FakeBackend:
+        batch_size = 250
+
+        def __init__(self) -> None:
+            self.requests: list[MappingBatchRequest] = []
+
+        def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
+            self.requests.append(request)
+            return (MappingDecision("Unknown", "Allowed", 0.75, "semantic match"),)
+
+    backend = FakeBackend()
+    backend_factory = SimpleNamespace(create=lambda: backend)
     repository = SimpleNamespace(
         load=lambda _: SimpleNamespace(metadata=SimpleNamespace(source_system="Legacy Alpha"))
     )
     monkeypatch.setattr(service, "load_validated_workbook", lambda path: model)
-    monkeypatch.setattr(service.writeback, "write", lambda *args, **kwargs: {"auto": 0, "llm": 0})
-    monkeypatch.setattr(service.llm, "run", lambda section, **kwargs: seen.append(kwargs))
+    monkeypatch.setattr(
+        service.writeback,
+        "write",
+        lambda *args, **kwargs: WriteReport(0, 1, 1, 1),
+    )
 
-    service.MappingService(repository=repository, backend_factory=backend_factory).run(
+    report = service.MappingService(repository=repository, backend_factory=backend_factory).run(
         service.MappingRequest(
             input_path=Path("input.xlsx"),
             output_path=tmp_path / "output.xlsx",
             use_llm=True,
             project_id="alpha",
+            max_passes=5,
         )
     )
 
-    assert seen == [
-        {"client": client, "model_id": "test-model", "source_system": "Legacy Alpha", "retries": 2}
-    ]
+    assert report.model_proposed == 1
+    assert report.pass_reports[0].resolved_cells == 1
+    assert report.stopped_early is True
+    assert backend.requests[0].source_system == "Legacy Alpha"
+
+
+def test_build_report_classifies_all_rows_by_effective_destinations() -> None:
+    section = Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2, 3],
+        notes_col=4,
+        header_row=1,
+        rows=[
+            SourceRow(2, ("Human full",), ("Building", "Commercial")),
+            SourceRow(3, ("Human partial",), ("Building", "")),
+            SourceRow(4, ("Automatic",), ("", "")),
+            SourceRow(5, ("Model partial",), ("", "")),
+            SourceRow(6, ("Reason only",), ("", "")),
+            SourceRow(7, ("Unresolved",), ("", "")),
+        ],
+        proposals={
+            4: Proposal(("Building", "Commercial"), "exact", 1.0),
+            5: Proposal(("Building", ""), "llm-parent", 0.8),
+            6: Proposal(("", ""), "llm", 0.2, "no faithful candidate"),
+        },
+    )
+    model = CrosswalkWorkbook("input.xlsx", {"modules": {}}, [section])
+    summary = ResolutionSummary(
+        passes=(PassReport(1, 3, 1, 2, 2),),
+        fully_mapped_rows=1,
+        partially_mapped_rows=1,
+        unresolved_rows=1,
+        stopped_early=True,
+    )
+
+    report = service.build_report(model, WriteReport(1, 1, 3, 2), summary)
+
+    assert report.rows == 6
+    assert report.premapped == 2
+    assert report.deterministic == 1
+    assert report.model_proposed == 1
+    assert report.remaining == 2
+    assert report.pass_reports == summary.passes
+    assert report.fully_mapped == 2
+    assert report.partially_mapped == 2
+    assert report.unresolved == 2
+    assert report.stopped_early is True
 
 
 def test_model_run_accepts_the_legacy_positional_client() -> None:

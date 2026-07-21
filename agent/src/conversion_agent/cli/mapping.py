@@ -12,11 +12,21 @@ import yaml
 from conversion_agent.config import CLIENTS_DIR
 from conversion_agent.core.errors import SettingsError
 from conversion_agent.core.settings import AppSettings
-from conversion_agent.guidance.backends import AnthropicBackendFactory
+from conversion_agent.mapping.backends import SettingsMappingBackendFactory
 from conversion_agent.mapping.service import MappingReport, MappingRequest, MappingService
 from conversion_agent.projects.filesystem import FilesystemProjectRepository
 
 from .common import render_error
+
+
+def _pass_limit(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("max passes must be an integer from 1 through 5") from exc
+    if not 1 <= parsed <= 5:
+        raise argparse.ArgumentTypeError("max passes must be from 1 through 5")
+    return parsed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,8 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--llm", action="store_true")
     parser.add_argument("--project")
     parser.add_argument("--projects-root")
-    parser.add_argument("--backend", choices=("anthropic", "bedrock"))
+    parser.add_argument("--backend", choices=("anthropic", "bedrock", "codex"))
     parser.add_argument("--model")
+    parser.add_argument("--max-passes", type=_pass_limit)
     parser.add_argument("--debug", action="store_true")
     return parser
 
@@ -62,7 +73,7 @@ def _run(args: argparse.Namespace) -> int:
     rules = _load_rules(args.rules)
     service = MappingService(
         repository=repository,
-        backend_factory=AnthropicBackendFactory(settings) if args.llm else None,
+        backend_factory=SettingsMappingBackendFactory(settings) if args.llm else None,
     )
     report = service.run(
         MappingRequest(
@@ -71,6 +82,9 @@ def _run(args: argparse.Namespace) -> int:
             token_map=rules.get("token_map", {}),
             use_llm=args.llm,
             project_id=args.project,
+            max_passes=(
+                args.max_passes if args.max_passes is not None else settings.mapping_max_passes
+            ),
         )
     )
     print(format_mapping_report(report))
@@ -109,5 +123,21 @@ def format_mapping_report(report: MappingReport) -> str:
         f"  model-proposed: {report.model_proposed}",
         f"  remaining: {report.remaining}",
     ]
+    lines.extend(
+        (
+            f"  pass {item.number}: resolved cells: {item.resolved_cells}; "
+            f"completed rows: {item.completed_rows}; deferred rows: {item.deferred_rows}; "
+            f"requests: {item.backend_requests}"
+        )
+        for item in report.pass_reports
+    )
+    lines.extend(
+        (
+            f"  fully mapped: {report.fully_mapped}",
+            f"  partially mapped: {report.partially_mapped}",
+            f"  unresolved: {report.unresolved}",
+            f"  stopped early: {'yes' if report.stopped_early else 'no'}",
+        )
+    )
     lines.extend(f"  warning: {warning}" for warning in report.warnings)
     return "\n".join(lines)

@@ -176,7 +176,7 @@ def _write_package(
     pending_notes: dict[str, list[tuple[int, int, str, str, bool]]] = {}
     for sec in model.sections:
         for row_idx, prop in sec.proposals.items():
-            kind = "llm" if prop.method == "llm" else "auto"
+            kind = "llm" if prop.method.startswith("llm") else "auto"
             for col, value in zip(sec.dst_cols, prop.dest):
                 if not value:
                     continue  # no-good-match proposals have no destination edit
