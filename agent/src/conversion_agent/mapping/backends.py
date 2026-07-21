@@ -86,6 +86,22 @@ def _validate_request(request: MappingBatchRequest, *, batch_size: int | None = 
         raise WorkbookError(
             f"Invalid model proposal batch for {request.section_key}: sources must be unique"
         )
+    if request.stage == "child":
+        if not isinstance(request.dependencies, Mapping) or set(request.dependencies) != set(
+            request.sources
+        ):
+            raise WorkbookError(
+                f"Invalid model proposal batch for {request.section_key}: child dependencies must "
+                "match the exact pending sources"
+            )
+        if any(
+            not isinstance(parent, str) or not parent.strip()
+            for parent in request.dependencies.values()
+        ):
+            raise WorkbookError(
+                f"Invalid model proposal batch for {request.section_key}: child dependencies must "
+                "have nonblank parent values"
+            )
     if not request.candidates or any(
         not isinstance(candidate, str) for candidate in request.candidates
     ):
