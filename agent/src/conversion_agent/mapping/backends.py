@@ -181,9 +181,10 @@ def validate_batch_result(
             raise WorkbookError(
                 f"Invalid model proposal batch for {request.section_key}: confidence must be in [0, 1]"
             )
-        if not isinstance(rationale, str):
+        if not isinstance(rationale, str) or not rationale.strip():
             raise WorkbookError(
-                f"Invalid model proposal batch for {request.section_key}: rationale must be text"
+                f"Invalid model proposal batch for {request.section_key}: rationale must be "
+                "nonblank text"
             )
         sources.append(source)
         decisions.append(MappingDecision(source, match, float(confidence), rationale))

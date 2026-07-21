@@ -280,3 +280,67 @@ def test_deterministic_parent_makes_child_eligible_on_first_model_pass() -> None
     assert [report.resolved_cells for report in summary.passes] == [1, 0]
     assert section.proposals[3].dest == ("Building", "Commercial")
     assert section.proposals[3].method == "llm"
+
+
+@pytest.mark.parametrize(
+    "cascade",
+    [
+        {"Zoning": ["Residential"]},
+        {"Building": []},
+    ],
+    ids=["missing-parent-key", "empty-parent-pool"],
+)
+def test_deterministic_child_requires_exact_configured_cascade_pool(
+    cascade: dict[str, list[str]],
+) -> None:
+    section, row = cascading_section()
+    section.cascade = cascade
+    row.values = ("Building", "Commercial")
+
+    assert resolve_row_parts(section, row) == (
+        DeterministicPart("Building", "exact", 1.0),
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "cascade",
+    [
+        {"Zoning": ["Residential"]},
+        {"Building": []},
+    ],
+    ids=["missing-parent-key", "empty-parent-pool"],
+)
+def test_model_retains_parent_without_requesting_an_unconfigured_child_pool(
+    cascade: dict[str, list[str]],
+) -> None:
+    section, _ = cascading_section("Legacy permit")
+    section.cascade = cascade
+    backend = FakeBackend([(MappingDecision("Legacy permit", "Building", 0.8, "building permit"),)])
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [request.stage for request in backend.requests] == ["parent"]
+    assert [report.resolved_cells for report in summary.passes] == [1, 0]
+    assert section.proposals[3].dest == ("Building", "")
+    assert section.proposals[3].note == (
+        "parent mapped (80%); child unmapped (80%): "
+        "no configured child candidates for parent Building"
+    )
+
+
+@pytest.mark.parametrize(
+    ("match", "confidence"),
+    [("Allowed", 0.8), (None, 0.2)],
+    ids=["mapped", "unmapped"],
+)
+def test_resolver_never_finalizes_a_note_without_a_reason(
+    match: str | None, confidence: float
+) -> None:
+    section = single_section("A")
+    backend = FakeBackend([(MappingDecision("A", match, confidence, "   "),)])
+
+    with pytest.raises(WorkbookError, match="rationale must be nonblank text"):
+        ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert section.proposals == {}

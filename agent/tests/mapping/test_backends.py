@@ -88,6 +88,14 @@ def test_rejects_invalid_complete_batch(payload: object) -> None:
         validate_batch_result(payload, request=request("A", "B"))
 
 
+@pytest.mark.parametrize("rationale", ["", "  \t "])
+def test_rejects_blank_rationale(rationale: str) -> None:
+    payload = {"mappings": [{**decision("A"), "rationale": rationale}]}
+
+    with pytest.raises(WorkbookError, match="rationale must be nonblank text"):
+        validate_batch_result(payload, request=request("A"))
+
+
 @pytest.mark.parametrize(
     "dependencies",
     [

@@ -140,6 +140,13 @@ class Matcher:
         return None
 
 
+def _child_candidates(section: Section, parent: str) -> list[str]:
+    """Return the exact configured child pool for an accepted parent."""
+    if section.cascade:
+        return section.cascade.get(parent, [])
+    return section.dest_lists[1] if len(section.dest_lists) > 1 else []
+
+
 def resolve_row_parts(
     section: Section,
     row: SourceRow,
@@ -180,7 +187,7 @@ def resolve_row_parts(
         return unresolved
 
     parent_part = DeterministicPart(*parent)
-    pool = section.cascade.get(parent_part.value) or section.dest_lists[1]
+    pool = _child_candidates(section, parent_part.value)
     child: tuple[str, str] | None
     if len(pool) == 1:
         child = (pool[0], "cascade-single")
@@ -190,7 +197,7 @@ def resolve_row_parts(
         ) or matcher.match_subset(" ".join(src), pool)
     if not child:
         return (parent_part, None)
-    if section.cascade and child[0] not in section.cascade.get(parent_part.value, [child[0]]):
+    if child[0] not in pool:
         return (parent_part, None)
     return (parent_part, DeterministicPart(*child))
 

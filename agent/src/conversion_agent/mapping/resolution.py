@@ -11,7 +11,7 @@ from .backends import (
     StructuredMappingBackend,
     validate_batch_result,
 )
-from .match import DeterministicPart, resolve_row_parts
+from .match import DeterministicPart, _child_candidates, resolve_row_parts
 from .model import (
     CrosswalkWorkbook,
     PassReport,
@@ -141,7 +141,9 @@ class ResolutionEngine:
                     continue
                 if before[1] is not None or state.last_child_parent == parent:
                     continue
-                candidates = tuple(section.cascade.get(parent) or section.dest_lists[1])
+                candidates = tuple(_child_candidates(section, parent))
+                if not candidates:
+                    continue
                 key = ("child", candidates)
                 groups.setdefault(key, []).append((state, 1, parent))
 
@@ -229,7 +231,11 @@ class ResolutionEngine:
                 child_decision = state.decisions[1]
                 if child_decision is None:
                     child_confidence = state.decisions[0].confidence if state.decisions[0] else 1.0
-                    reason = "requires parent destination first"
+                    parent_value = _accepted_value(parent)
+                    if parent_value and not _child_candidates(state.section, parent_value):
+                        reason = f"no configured child candidates for parent {parent_value}"
+                    else:
+                        reason = "requires parent destination first"
                 else:
                     child_confidence = child_decision.confidence
                     reason = child_decision.rationale[:MAX_RATIONALE_LENGTH]
