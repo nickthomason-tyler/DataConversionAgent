@@ -186,6 +186,7 @@ def validate_batch_result(
                 f"Invalid model proposal batch for {request.section_key}: rationale must be "
                 "nonblank text"
             )
+        rationale = rationale.strip()
         sources.append(source)
         decisions.append(MappingDecision(source, match, float(confidence), rationale))
 

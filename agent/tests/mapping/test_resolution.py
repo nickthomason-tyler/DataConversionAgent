@@ -344,3 +344,21 @@ def test_resolver_never_finalizes_a_note_without_a_reason(
         ResolutionEngine(backend).resolve(workbook(section), None)
 
     assert section.proposals == {}
+
+
+def test_resolver_notes_keep_reason_after_more_than_180_leading_spaces() -> None:
+    section = single_section("A", "B")
+    rationale = f"{' ' * 181}actual reason"
+    backend = FakeBackend(
+        [
+            (
+                MappingDecision("A", "Allowed", 0.8, rationale),
+                MappingDecision("B", None, 0.2, rationale),
+            )
+        ]
+    )
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert section.proposals[2].note == "mapped (80%): actual reason"
+    assert section.proposals[3].note == "unmapped (20%): actual reason"

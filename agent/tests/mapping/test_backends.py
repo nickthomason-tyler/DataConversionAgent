@@ -96,6 +96,15 @@ def test_rejects_blank_rationale(rationale: str) -> None:
         validate_batch_result(payload, request=request("A"))
 
 
+def test_normalizes_outer_rationale_whitespace_and_preserves_internal_whitespace() -> None:
+    rationale = f"{' ' * 181}actual  reason\t\n"
+    payload = {"mappings": [{**decision("A"), "rationale": rationale}]}
+
+    assert validate_batch_result(payload, request=request("A")) == (
+        MappingDecision("A", "Allowed", 0.9, "actual  reason"),
+    )
+
+
 @pytest.mark.parametrize(
     "dependencies",
     [
