@@ -273,6 +273,7 @@ def test_invalid_mapping_rules_use_config_exit_two(tmp_path: Path, entrypoint: s
     ("module", "usage"),
     [
         ("conversion_agent.cli", "usage: conversion-agent"),
+        ("conversion_agent.cli.mapping", "usage: conversion-map"),
         ("conversion_agent.mapping.cli", "usage: conversion-map"),
         ("conversion_agent.mapping.apply", "usage: conversion-apply"),
     ],

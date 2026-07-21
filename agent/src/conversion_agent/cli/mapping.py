@@ -141,3 +141,7 @@ def format_mapping_report(report: MappingReport) -> str:
     )
     lines.extend(f"  warning: {warning}" for warning in report.warnings)
     return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

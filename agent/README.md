@@ -47,6 +47,39 @@ The equivalent console scripts are `conversion-map` and `conversion-apply`.
 `conversion-map` also accepts additive `--project`, `--projects-root`,
 `--backend`, `--model`, and `--debug` flags; it only calls a model with `--llm`.
 
+## Model-assisted mapping
+
+The Codex backend is mapping-only: use it through `conversion-map` to propose
+crosswalk values. It is not a backend for the `conversion-agent` guidance CLI.
+For an explicit Codex mapping run, select the backend and model alongside
+`--llm`:
+
+```bash
+conversion-map input.xlsx output.xlsx \
+  --llm \
+  --backend codex \
+  --model gpt-5.6-sol \
+  --max-passes 5
+```
+
+`--max-passes` accepts one through five passes (and defaults from
+`CONVERSION_AGENT_MAPPING_MAX_PASSES`, which is five). Resolution stops early
+after a complete pass makes no progress, so five is a hard maximum rather than
+a required number of requests.
+
+For a two-column cascading destination, the resolver maps the parent first,
+then offers only that parent's configured child candidates. This parent-first
+cascade prevents a child from being accepted without its destination parent.
+Every proposed row receives a confidence and reason note. A model value is
+accepted at the inclusive threshold `confidence >= 50%`; lower-confidence
+values remain unmapped with their reason recorded for review.
+
+The mapping adapter discovers Codex in this order: the executable set by
+`CONVERSION_AGENT_CODEX_EXECUTABLE`, the Codex desktop-app executable, then a
+`codex` executable on `PATH`. The override must name an executable file; use
+`--debug` to reveal discovery or subprocess details when a mapping request
+fails.
+
 ## Project layout
 
 Keep each real project as a direct child of the approved projects root. Do not
@@ -115,7 +148,10 @@ python -m pytest tests -m 'not live' -v
 Live backend tests are opt-in and must run only in an explicitly configured
 Anthropic or Bedrock environment. The tests are always collected, then skip
 without the required credential configuration, so the default offline suite
-never sends a network request.
+never sends a network request. Codex adapter coverage uses an offline fake
+subprocess runner; it neither starts a Codex process nor changes a workbook.
+A real Codex workbook mapping is an explicit acceptance action, outside default
+CI, and must use an approved non-client workbook and separate output path.
 
 ```bash
 python -m pytest -m live -v
