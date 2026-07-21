@@ -115,7 +115,9 @@ class MappingService:
                 raise ValueError("A backend factory is required when use_llm is enabled")
             source_system = project.metadata.source_system if project else None
             resolution = ResolutionEngine(
-                self.backend_factory.create(), max_passes=request.max_passes
+                self.backend_factory.create(),
+                max_passes=request.max_passes,
+                token_map=request.token_map,
             ).resolve(model, source_system)
         else:
             for section in model.sections:

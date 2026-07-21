@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -74,14 +75,21 @@ def _validated_decisions(
 
 
 class ResolutionEngine:
-    def __init__(self, backend: StructuredMappingBackend, *, max_passes: int = 5) -> None:
+    def __init__(
+        self,
+        backend: StructuredMappingBackend,
+        *,
+        max_passes: int = 5,
+        token_map: Mapping[str, str] | None = None,
+    ) -> None:
         if not 1 <= max_passes <= 5:
             raise ValueError("max_passes must be between 1 and 5")
         self.backend = backend
         self.max_passes = max_passes
+        self.token_map = dict(token_map or {})
 
     def resolve(self, model: CrosswalkWorkbook, source_system: str | None) -> ResolutionSummary:
-        states = self._seed_states(model)
+        states = self._seed_states(model, self.token_map)
         reports: list[PassReport] = []
 
         for number in range(1, self.max_passes + 1):
@@ -184,14 +192,16 @@ class ResolutionEngine:
         return PassReport(number, resolved_cells, completed, deferred, requests)
 
     @staticmethod
-    def _seed_states(model: CrosswalkWorkbook) -> list[_RowState]:
+    def _seed_states(
+        model: CrosswalkWorkbook, token_map: dict[str, str] | None = None
+    ) -> list[_RowState]:
         states: list[_RowState] = []
         for section in model.sections:
             for row in section.rows:
                 if any(value.strip() for value in row.existing):
                     continue
                 deterministic: list[DeterministicPart | MappingDecision | None] = list(
-                    resolve_row_parts(section, row)
+                    resolve_row_parts(section, row, token_map)
                 )
                 states.append(
                     _RowState(

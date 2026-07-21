@@ -119,6 +119,54 @@ def test_service_runs_backend_neutral_resolver_and_reports_passes(monkeypatch, t
     assert backend.requests[0].source_system == "Legacy Alpha"
 
 
+def test_service_forwards_token_map_to_llm_deterministic_seeding(monkeypatch, tmp_path) -> None:
+    section = Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2],
+        notes_col=3,
+        header_row=1,
+        rows=[SourceRow(row_idx=2, values=("permitcode",), existing=("",))],
+        dest_lists=[["Building Permit"]],
+    )
+    model = CrosswalkWorkbook("input.xlsx", {"modules": {}}, [section])
+
+    class FakeBackend:
+        batch_size = 250
+
+        def __init__(self) -> None:
+            self.requests: list[MappingBatchRequest] = []
+
+        def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
+            self.requests.append(request)
+            return (MappingDecision("permitcode", "Building Permit", 0.75, "semantic match"),)
+
+    backend = FakeBackend()
+    monkeypatch.setattr(service, "load_validated_workbook", lambda _: model)
+    monkeypatch.setattr(
+        service.writeback,
+        "write",
+        lambda *args, **kwargs: WriteReport(1, 0, 1, 1),
+    )
+
+    report = service.MappingService(backend_factory=SimpleNamespace(create=lambda: backend)).run(
+        service.MappingRequest(
+            Path("input.xlsx"),
+            tmp_path / "output.xlsx",
+            token_map={"permitcode": "building permit"},
+            use_llm=True,
+        )
+    )
+
+    assert section.proposals[2].dest == ("Building Permit",)
+    assert section.proposals[2].method == "abbrev"
+    assert section.proposals[2].note == "mapped (100%): deterministic abbrev match"
+    assert backend.requests == []
+    assert report.deterministic == 1
+    assert report.model_proposed == 0
+
+
 def test_build_report_classifies_all_rows_by_effective_destinations() -> None:
     section = Section(
         tab="Permits",

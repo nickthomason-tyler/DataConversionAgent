@@ -257,6 +257,22 @@ def test_seeds_deterministic_values_and_leaves_human_rows_untouched() -> None:
     assert summary.unresolved_rows == 0
 
 
+def test_token_map_is_copied_and_seeds_deterministic_values_without_backend_request() -> None:
+    section = single_section("permitcode")
+    section.dest_lists = [["Building Permit"]]
+    backend = FakeBackend([])
+    token_map = {"permitcode": "building permit"}
+    engine = ResolutionEngine(backend, token_map=token_map)
+    token_map["permitcode"] = "other"
+
+    engine.resolve(workbook(section), None)
+
+    assert section.proposals[2].dest == ("Building Permit",)
+    assert section.proposals[2].method == "abbrev"
+    assert section.proposals[2].note == "mapped (100%): deterministic abbrev match"
+    assert backend.requests == []
+
+
 def test_bounds_model_rationale_to_180_characters() -> None:
     section = single_section("A")
     backend = FakeBackend([(MappingDecision("A", "Allowed", 0.9, "x" * 200),)])
