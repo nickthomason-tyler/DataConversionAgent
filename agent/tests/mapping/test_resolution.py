@@ -108,6 +108,23 @@ def test_accepts_fifty_percent_and_explains_below_threshold() -> None:
     assert summary.unresolved_rows == 1
 
 
+def test_whitespace_only_candidates_never_become_destinations() -> None:
+    section = single_section("1", "Legacy district")
+    section.dest_lists = [[" "]]
+    backend = FakeBackend(
+        [(MappingDecision("Legacy district", " ", 1.0, "only configured candidate"),)]
+    )
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert backend.requests == []
+    assert section.proposals[2].dest == ("",)
+    assert section.proposals[2].note == "unmapped (0%): no faithful candidate"
+    assert section.proposals[3].dest == ("",)
+    assert section.proposals[3].note == "unmapped (0%): no faithful candidate"
+    assert summary.unresolved_rows == 2
+
+
 def test_confidence_formatting_does_not_round_rejected_values_to_threshold() -> None:
     assert _format_confidence(0.49999) == "49.999%"
     assert _format_confidence(0.50) == "50%"

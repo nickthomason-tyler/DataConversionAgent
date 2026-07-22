@@ -64,6 +64,11 @@ class DeterministicPart:
     confidence: float = 1.0
 
 
+def _nonblank_candidates(candidates: list[str]) -> list[str]:
+    """Retain exact configured values while excluding blank placeholders."""
+    return [candidate for candidate in candidates if candidate.strip()]
+
+
 class Matcher:
     def __init__(self, token_map: dict[str, str] | None = None):
         self.token_map = {**ABBREV, **{k.casefold(): v for k, v in (token_map or {}).items()}}
@@ -102,7 +107,7 @@ class Matcher:
             return None
         for level in range(1, max_level + 1):
             idx: dict[str, list[str]] = {}
-            for c in candidates:
+            for c in _nonblank_candidates(candidates):
                 idx.setdefault(self.norm(c, level), []).append(c)
             hits = set(idx.get(self.norm(value, level), []))
             if len(hits) == 1:
@@ -143,8 +148,9 @@ class Matcher:
 def _child_candidates(section: Section, parent: str) -> list[str]:
     """Return the exact configured child pool for an accepted parent."""
     if section.cascade:
-        return section.cascade.get(parent, [])
-    return section.dest_lists[1] if len(section.dest_lists) > 1 else []
+        return _nonblank_candidates(section.cascade.get(parent, []))
+    candidates = section.dest_lists[1] if len(section.dest_lists) > 1 else []
+    return _nonblank_candidates(candidates)
 
 
 def resolve_row_parts(

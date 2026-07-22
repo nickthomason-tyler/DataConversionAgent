@@ -12,7 +12,7 @@ from .backends import (
     StructuredMappingBackend,
     validate_batch_result,
 )
-from .match import DeterministicPart, _child_candidates, resolve_row_parts
+from .match import DeterministicPart, _child_candidates, _nonblank_candidates, resolve_row_parts
 from .model import (
     CrosswalkWorkbook,
     PassReport,
@@ -135,16 +135,22 @@ class ResolutionEngine:
                 before = snapshot[id(state)]
                 if len(before) == 1:
                     if before[0] is None and not state.attempted[0]:
+                        candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
+                        if not candidates:
+                            continue
                         key: tuple[_Stage, tuple[str, ...]] = (
                             "single",
-                            tuple(section.dest_lists[0]),
+                            candidates,
                         )
                         groups.setdefault(key, []).append((state, 0, None))
                     continue
                 parent = _accepted_value(before[0])
                 if parent is None:
                     if before[0] is None and not state.attempted[0]:
-                        key = ("parent", tuple(section.dest_lists[0]))
+                        candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
+                        if not candidates:
+                            continue
+                        key = ("parent", candidates)
                         groups.setdefault(key, []).append((state, 0, None))
                     continue
                 if before[1] is not None or state.last_child_parent == parent:
