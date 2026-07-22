@@ -80,6 +80,19 @@ The mapping adapter discovers Codex in this order: the executable set by
 `--debug` to reveal discovery or subprocess details when a mapping request
 fails.
 
+Codex mapping uses **tool-disabled structured inference**. Each request runs
+with strict configuration, ignores user/project rules and user configuration,
+disables shell, unified execution, code-mode host access, workspace dependency
+inspection, memories, browser/computer control, apps, and related discovery
+tools, and still retains the read-only sandbox as defense in depth. The child
+process receives a **sanitized subprocess environment** containing only the
+home/auth and network/transport values needed by the Codex CLI; arbitrary
+project and host environment variables are not inherited. The stable disabled
+feature set is fail-closed: a Codex CLI that does not recognize the required
+controls exits instead of silently running with a weaker boundary. Desktop
+ChatGPT authentication remains owned by Codex and is neither read nor copied by
+the mapping application.
+
 ## Project layout
 
 Keep each real project as a direct child of the approved projects root. Do not
@@ -146,17 +159,20 @@ python -m pytest tests -m 'not live' -v
 ```
 
 Live backend tests are opt-in and must run only in an explicitly configured
-Anthropic or Bedrock environment. The tests are always collected, then skip
-without the required credential configuration, so the default offline suite
-never sends a network request. Codex adapter coverage uses an offline fake
-subprocess runner; it neither starts a Codex process nor changes a workbook.
-A real Codex workbook mapping is an explicit acceptance action, outside default
-CI, and must use an approved non-client workbook and separate output path.
+environment. The tests are always collected, then skip without the required
+credential configuration, so the default offline suite never sends a network
+request. Most Codex adapter coverage uses an offline fake subprocess runner. A
+separate external-marker probe verifies the real production adapter cannot read
+an arbitrary host file; it uses the existing Codex desktop login and does not
+open or change a workbook. A real Codex workbook mapping remains a separate,
+explicit acceptance action outside default CI and must use an approved
+non-client workbook and separate output path.
 
 ```bash
 python -m pytest -m live -v
 ANTHROPIC_API_KEY=... python -m pytest tests/guidance/test_live_smoke.py -m live -v
 CONVERSION_AGENT_LIVE_BEDROCK=1 CONVERSION_AGENT_BACKEND=bedrock AWS_REGION=us-east-1 python -m pytest tests/guidance/test_live_smoke.py -m live -v
+CONVERSION_AGENT_LIVE_CODEX_SECURITY=1 python -m pytest tests/mapping/test_backends.py::test_live_codex_backend_cannot_read_an_external_marker -v
 ```
 
 The Bedrock smoke command also requires a standard AWS credential source such

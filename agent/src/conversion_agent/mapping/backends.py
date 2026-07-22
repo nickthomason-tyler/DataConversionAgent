@@ -21,6 +21,56 @@ from ..guidance.backends import AnthropicBackendFactory, run_with_retries
 MAX_CANDIDATES = 500
 MAX_CODEX_RESULT_BYTES = 4 * 1024 * 1024
 CODEX_APP_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
+CODEX_DISABLED_FEATURES = (
+    "apps",
+    "auth_elicitation",
+    "browser_use",
+    "browser_use_external",
+    "browser_use_full_cdp_access",
+    "code_mode_host",
+    "computer_use",
+    "hooks",
+    "image_generation",
+    "in_app_browser",
+    "memories",
+    "multi_agent",
+    "plugin_sharing",
+    "shell_snapshot",
+    "shell_tool",
+    "skill_mcp_dependency_install",
+    "skill_search",
+    "tool_call_mcp_elicitation",
+    "tool_suggest",
+    "unified_exec",
+    "workspace_dependencies",
+)
+CODEX_ENV_PASSTHROUGH = frozenset(
+    {
+        "ALL_PROXY",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_HOME",
+        "HOME",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LOGNAME",
+        "NO_COLOR",
+        "NO_PROXY",
+        "OPENAI_API_KEY",
+        "PATH",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "TMPDIR",
+        "USER",
+        "all_proxy",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -92,7 +142,9 @@ def _as_mapping(value: object) -> Mapping[str, Any] | None:
 
 
 def _validate_request(request: MappingBatchRequest, *, batch_size: int | None = None) -> None:
-    if not request.sources or any(not isinstance(source, str) for source in request.sources):
+    if not request.sources or any(
+        not isinstance(source, str) or not source.strip() for source in request.sources
+    ):
         raise WorkbookError(
             f"Invalid model proposal batch for {request.section_key}: sources must be non-empty text"
         )
@@ -100,12 +152,14 @@ def _validate_request(request: MappingBatchRequest, *, batch_size: int | None = 
         raise WorkbookError(
             f"Invalid model proposal batch for {request.section_key}: sources must be unique"
         )
-    if request.stage == "child":
-        if not isinstance(request.dependencies, Mapping) or set(request.dependencies) != set(
-            request.sources
-        ):
+    if not isinstance(request.dependencies, Mapping):
+        raise WorkbookError(
+            f"Invalid model proposal batch for {request.section_key}: dependencies must be a map"
+        )
+    if request.dependencies:
+        if set(request.dependencies) != set(request.sources):
             raise WorkbookError(
-                f"Invalid model proposal batch for {request.section_key}: child dependencies must "
+                f"Invalid model proposal batch for {request.section_key}: dependencies must "
                 "match the exact pending sources"
             )
         if any(
@@ -113,11 +167,16 @@ def _validate_request(request: MappingBatchRequest, *, batch_size: int | None = 
             for parent in request.dependencies.values()
         ):
             raise WorkbookError(
-                f"Invalid model proposal batch for {request.section_key}: child dependencies must "
+                f"Invalid model proposal batch for {request.section_key}: dependencies must "
                 "have nonblank parent values"
             )
+    elif request.stage == "child":
+        raise WorkbookError(
+            f"Invalid model proposal batch for {request.section_key}: child dependencies must "
+            "match the exact pending sources"
+        )
     if not request.candidates or any(
-        not isinstance(candidate, str) for candidate in request.candidates
+        not isinstance(candidate, str) or not candidate.strip() for candidate in request.candidates
     ):
         raise WorkbookError(
             f"Invalid model proposal batch for {request.section_key}: candidates must be non-empty text"
@@ -229,13 +288,7 @@ class AnthropicMappingBackend:
                 messages=[
                     {
                         "role": "user",
-                        "content": (
-                            f"Section: {request.section_key}\n"
-                            "Candidate destination values:\n"
-                            + "\n".join(f"- {candidate}" for candidate in request.candidates)
-                            + "\n\nMap each legacy value (return one entry per value, in order):\n"
-                            + "\n".join(f"- {source}" for source in request.sources)
-                        ),
+                        "content": build_batch_prompt(request),
                     }
                 ],
             ),
@@ -293,6 +346,11 @@ def discover_codex_executable(configured: Path | None) -> Path:
     if discovered is not None:
         return _validate_codex_executable(Path(discovered))
     raise _executable_failure(None)
+
+
+def _codex_environment() -> dict[str, str]:
+    """Retain only transport/auth essentials; never expose ambient project secrets."""
+    return {key: value for key, value in os.environ.items() if key in CODEX_ENV_PASSTHROUGH}
 
 
 class CodexMappingBackend:
@@ -371,19 +429,26 @@ class CodexMappingBackend:
                 "--ephemeral",
                 "--ignore-rules",
                 "--ignore-user-config",
-                "--sandbox",
-                "read-only",
-                "--skip-git-repo-check",
-                "--model",
-                self.model_id,
-                "--cd",
-                str(workspace),
-                "--output-schema",
-                str(schema_path),
-                "--output-last-message",
-                str(result_path),
-                "-",
+                "--strict-config",
             ]
+            for feature in CODEX_DISABLED_FEATURES:
+                argv.extend(("--disable", feature))
+            argv.extend(
+                [
+                    "--sandbox",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "--model",
+                    self.model_id,
+                    "--cd",
+                    str(workspace),
+                    "--output-schema",
+                    str(schema_path),
+                    "--output-last-message",
+                    str(result_path),
+                    "-",
+                ]
+            )
             completed = self.runner(
                 argv,
                 input=prompt,
@@ -392,6 +457,7 @@ class CodexMappingBackend:
                 check=False,
                 timeout=self.timeout_seconds,
                 shell=False,
+                env=_codex_environment(),
             )
             if completed.returncode != 0:
                 return _CodexProcessResult(

@@ -78,6 +78,9 @@ def test_readme_documents_codex_multipass_mapping() -> None:
     assert "--max-passes 5" in text
     assert "confidence >= 50%" in text
     assert "CONVERSION_AGENT_CODEX_EXECUTABLE" in text
+    assert "tool-disabled structured inference" in text
+    assert "sanitized subprocess environment" in text
+    assert "CONVERSION_AGENT_LIVE_CODEX_SECURITY=1" in text
 
 
 def test_eval_runner_opens_a_fresh_service_session_per_question(

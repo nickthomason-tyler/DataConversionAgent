@@ -41,7 +41,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: requires a configured Anthropic or Bedrock backend"]
+markers = ["live: requires an explicitly configured external backend or Codex login"]
 
 [tool.ruff]
 target-version = "py311"

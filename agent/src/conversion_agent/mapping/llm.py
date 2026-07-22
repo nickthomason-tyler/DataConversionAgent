@@ -13,7 +13,7 @@ import anthropic
 from .. import backend
 from ..core.errors import WorkbookError
 from .backends import AnthropicMappingBackend, MappingBatchRequest
-from .model import Proposal, Section
+from .model import Proposal, Section, SourceRow
 
 BATCH = 40
 MAX_BATCH = 40
@@ -44,14 +44,24 @@ def run(
     """Propose mappings for rows Lane 1 left unmatched (single-dest sections)."""
     if not section.dest_lists or len(section.dst_cols) != 1:
         return  # multi-column sections need the two-stage flow; see cli notes
-    candidates = section.dest_lists[0]
-    if not candidates or any(not isinstance(candidate, str) for candidate in candidates):
+    configured_candidates = section.dest_lists[0]
+    if any(not isinstance(candidate, str) for candidate in configured_candidates):
         raise WorkbookError(f"Section {section.key} has an invalid model candidate list")
+    candidates = [candidate for candidate in configured_candidates if candidate.strip()]
+    if not candidates:
+        return
     if not 1 <= BATCH <= MAX_BATCH:
         raise WorkbookError(f"Configured model batch limit must be between 1 and {MAX_BATCH}")
 
-    pending = list(section.unmatched)
-    pending_sources = [" | ".join(value for value in row.values if value) for row in pending]
+    pending_with_sources: list[tuple[SourceRow, str]] = []
+    for row in section.unmatched:
+        if any(not isinstance(value, str) for value in row.values):
+            raise WorkbookError(f"Section {section.key} has an invalid pending source")
+        source = " | ".join(value.strip() for value in row.values if value.strip())
+        if source:
+            pending_with_sources.append((row, source))
+    pending = [row for row, _ in pending_with_sources]
+    pending_sources = [source for _, source in pending_with_sources]
     if len(set(pending_sources)) != len(pending_sources):
         raise WorkbookError(f"Section {section.key} must have unique pending sources")
     if not pending:

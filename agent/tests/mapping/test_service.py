@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -394,3 +395,56 @@ def test_model_run_rejects_candidate_and_batch_limits_before_request(monkeypatch
     monkeypatch.setattr(llm, "BATCH", 41)
     with pytest.raises(WorkbookError, match="batch limit"):
         llm.run(_llm_section("A"), client)
+
+
+def test_model_run_filters_whitespace_only_candidates_before_request() -> None:
+    section = _llm_section("A", candidates=[" ", "Allowed", "\t"])
+    seen: dict[str, object] = {}
+
+    def parse(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(parsed_output={"mappings": [_mapping("A")]})
+
+    llm.run(section, SimpleNamespace(messages=SimpleNamespace(parse=parse)))
+
+    match_schema = seen["output_config"]["format"]["schema"]["properties"]["mappings"]["items"][
+        "properties"
+    ]["match"]
+    assert match_schema["anyOf"][0]["enum"] == ["Allowed"]
+    assert section.proposals[2].dest == ("Allowed",)
+
+
+def test_model_run_filters_whitespace_source_components_and_skips_blank_sources() -> None:
+    section = _llm_section("placeholder", "placeholder")
+    section.rows[0].values = (" ", "A", "\t")
+    section.rows[1].values = (" ", "\t")
+    seen: dict[str, object] = {}
+
+    def parse(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(parsed_output={"mappings": [_mapping("A")]})
+
+    llm.run(section, SimpleNamespace(messages=SimpleNamespace(parse=parse)))
+
+    content = seen["messages"][0]["content"]
+    serialized = json.loads(content.split("Request:\n", 1)[1])
+    assert serialized["sources"] == ["A"]
+    assert section.proposals[2].dest == ("Allowed",)
+    assert 3 not in section.proposals
+
+
+def test_model_run_with_only_blank_candidates_or_sources_never_calls_backend() -> None:
+    client = SimpleNamespace(
+        messages=SimpleNamespace(
+            parse=lambda **_: pytest.fail("blank components must not reach the provider")
+        )
+    )
+    blank_candidates = _llm_section("A", candidates=[" ", "\t"])
+    blank_sources = _llm_section("placeholder")
+    blank_sources.rows[0].values = (" ", "\t")
+
+    llm.run(blank_candidates, client)
+    llm.run(blank_sources, client)
+
+    assert blank_candidates.proposals == {}
+    assert blank_sources.proposals == {}

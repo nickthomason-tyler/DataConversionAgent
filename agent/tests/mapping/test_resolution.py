@@ -274,6 +274,60 @@ def test_seeds_deterministic_values_and_leaves_human_rows_untouched() -> None:
     assert summary.unresolved_rows == 0
 
 
+@pytest.mark.parametrize(
+    (
+        "existing",
+        "expected_stage",
+        "expected_candidates",
+        "expected_dependency",
+        "decision_match",
+        "expected_proposal",
+    ),
+    [
+        (
+            ("Building", ""),
+            "child",
+            ("Commercial", "Residential"),
+            "Building",
+            "Commercial",
+            ("", "Commercial"),
+        ),
+        (
+            ("", "Commercial"),
+            "parent",
+            ("Building",),
+            "Commercial",
+            "Building",
+            ("Building", ""),
+        ),
+    ],
+    ids=["human-parent-blank-child", "blank-parent-human-child"],
+)
+def test_valid_preexisting_cascade_values_are_immutable_dependencies(
+    existing: tuple[str, str],
+    expected_stage: str,
+    expected_candidates: tuple[str, ...],
+    expected_dependency: str,
+    decision_match: str,
+    expected_proposal: tuple[str, str],
+) -> None:
+    section, row = cascading_section("Legacy permit")
+    row.existing = existing
+    backend = FakeBackend(
+        [(MappingDecision("Legacy permit", decision_match, 0.8, "dependency-aware match"),)]
+    )
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [request.stage for request in backend.requests] == [expected_stage]
+    assert backend.requests[0].candidates == expected_candidates
+    assert backend.requests[0].dependencies == {"Legacy permit": expected_dependency}
+    assert section.proposals[row.row_idx].dest == expected_proposal
+    assert section.proposals[row.row_idx].note == "mapped (80%): dependency-aware match"
+    assert summary.fully_mapped_rows == 1
+    assert [report.resolved_cells for report in summary.passes] == [1, 0]
+
+
 def test_token_map_is_copied_and_seeds_deterministic_values_without_backend_request() -> None:
     section = single_section("permitcode")
     section.dest_lists = [["Building Permit"]]

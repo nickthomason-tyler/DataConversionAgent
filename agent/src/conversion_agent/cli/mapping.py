@@ -126,8 +126,8 @@ def format_mapping_report(report: MappingReport) -> str:
     lines.extend(
         (
             f"  pass {item.number}: resolved cells: {item.resolved_cells}; "
-            f"completed rows: {item.completed_rows}; deferred rows: {item.deferred_rows}; "
-            f"requests: {item.backend_requests}"
+            f"newly completed rows: {item.completed_rows}; "
+            f"deferred rows: {item.deferred_rows}; backend requests: {item.backend_requests}"
         )
         for item in report.pass_reports
     )

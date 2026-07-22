@@ -31,18 +31,39 @@ _Stage = Literal["single", "parent", "child"]
 class _RowState:
     section: Section
     row: SourceRow
-    accepted: list[DeterministicPart | MappingDecision | None]
+    accepted: list[DeterministicPart | MappingDecision | _ExistingPart | None]
     decisions: list[MappingDecision | None]
     attempted: list[bool]
+    preexisting: tuple[bool, ...]
     last_child_parent: str | None = None
 
 
-def _accepted_value(part: DeterministicPart | MappingDecision | None) -> str | None:
+@dataclass(frozen=True)
+class _ExistingPart:
+    """A valid human destination retained as an immutable dependency."""
+
+    value: str
+    confidence: float = 1.0
+
+
+def _accepted_value(
+    part: DeterministicPart | MappingDecision | _ExistingPart | None,
+) -> str | None:
     if isinstance(part, DeterministicPart):
         return part.value
     if isinstance(part, MappingDecision):
         return part.match
+    if isinstance(part, _ExistingPart):
+        return part.value
     return None
+
+
+def _parent_candidates_for_child(section: Section, child: str) -> list[str]:
+    """Restrict a blank parent to values compatible with an immutable child."""
+    parents = _nonblank_candidates(section.dest_lists[0])
+    if not section.cascade:
+        return parents
+    return [parent for parent in parents if child in _child_candidates(section, parent)]
 
 
 def _format_confidence(confidence: float) -> str:
@@ -148,10 +169,13 @@ class ResolutionEngine:
                 if parent is None:
                     if before[0] is None and not state.attempted[0]:
                         candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
+                        child = _accepted_value(before[1])
+                        if child is not None:
+                            candidates = tuple(_parent_candidates_for_child(section, child))
                         if not candidates:
                             continue
                         key = ("parent", candidates)
-                        groups.setdefault(key, []).append((state, 0, None))
+                        groups.setdefault(key, []).append((state, 0, child))
                     continue
                 if before[1] is not None or state.last_child_parent == parent:
                     continue
@@ -171,9 +195,9 @@ class ResolutionEngine:
                         candidates=candidates,
                         source_system=source_system,
                         dependencies={
-                            _source(state.row): parent
-                            for state, _, parent in batch
-                            if parent is not None
+                            _source(state.row): dependency
+                            for state, _, dependency in batch
+                            if dependency is not None
                         },
                     )
                     decisions = _validated_decisions(self.backend.map_batch(request), request)
@@ -204,18 +228,59 @@ class ResolutionEngine:
         states: list[_RowState] = []
         for section in model.sections:
             for row in section.rows:
-                if any(value.strip() for value in row.existing):
-                    continue
-                deterministic: list[DeterministicPart | MappingDecision | None] = list(
-                    resolve_row_parts(section, row, token_map)
+                destination_count = len(section.dst_cols)
+                existing_values = tuple(
+                    row.existing[index].strip() if index < len(row.existing) else ""
+                    for index in range(destination_count)
                 )
+                preexisting = tuple(bool(value) for value in existing_values)
+                if all(preexisting):
+                    continue
+                accepted: list[DeterministicPart | MappingDecision | _ExistingPart | None] = [
+                    None
+                ] * destination_count
+                valid_existing = True
+                for index, value in enumerate(existing_values):
+                    if not value:
+                        continue
+                    candidates = (
+                        _nonblank_candidates(section.dest_lists[index])
+                        if index < len(section.dest_lists)
+                        else []
+                    )
+                    if value not in candidates:
+                        valid_existing = False
+                        break
+                    accepted[index] = _ExistingPart(value)
+                if (
+                    valid_existing
+                    and destination_count == 2
+                    and existing_values[0]
+                    and existing_values[1]
+                    and existing_values[1] not in _child_candidates(section, existing_values[0])
+                ):
+                    valid_existing = False
+                if not valid_existing:
+                    continue
+
+                deterministic = list(resolve_row_parts(section, row, token_map))
+                for index, part in enumerate(deterministic):
+                    if accepted[index] is not None or part is None:
+                        continue
+                    if destination_count == 2:
+                        parent = existing_values[0] or _accepted_value(deterministic[0])
+                        child = existing_values[1] or _accepted_value(deterministic[1])
+                        if parent and child and child not in _child_candidates(section, parent):
+                            continue
+                    accepted[index] = part
                 states.append(
                     _RowState(
                         section,
                         row,
-                        deterministic,
-                        [None] * len(deterministic),
-                        [False] * len(deterministic),
+                        accepted,
+                        [None] * destination_count,
+                        [False] * destination_count,
+                        preexisting,
                     )
                 )
         return states
@@ -223,7 +288,10 @@ class ResolutionEngine:
     @staticmethod
     def _finalize(states: list[_RowState]) -> None:
         for state in states:
-            destinations = tuple(_accepted_value(part) or "" for part in state.accepted)
+            destinations = tuple(
+                "" if state.preexisting[index] else (_accepted_value(part) or "")
+                for index, part in enumerate(state.accepted)
+            )
             model_decisions = [decision for decision in state.decisions if decision is not None]
             deterministic = [part for part in state.accepted if isinstance(part, DeterministicPart)]
             if model_decisions:
@@ -256,10 +324,23 @@ class ResolutionEngine:
                     child_confidence = child_decision.confidence
                     reason = child_decision.rationale[:MAX_RATIONALE_LENGTH]
                 confidence = min(parent_confidence, child_confidence)
-                note = (
-                    f"parent mapped ({_format_confidence(parent_confidence)}); "
-                    f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
+                if state.preexisting[0]:
+                    confidence = child_confidence
+                    note = f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
+                else:
+                    note = (
+                        f"parent mapped ({_format_confidence(parent_confidence)}); "
+                        f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
+                    )
+            elif len(state.accepted) == 2 and state.accepted[1] is not None:
+                parent_decision = state.decisions[0]
+                confidence = parent_decision.confidence if parent_decision is not None else 0.0
+                rationale = (
+                    parent_decision.rationale[:MAX_RATIONALE_LENGTH]
+                    if parent_decision is not None
+                    else "no faithful candidate"
                 )
+                note = f"parent unmapped ({_format_confidence(confidence)}): {rationale}"
             else:
                 decision = next((item for item in state.decisions if item is not None), None)
                 confidence = decision.confidence if decision is not None else 0.0

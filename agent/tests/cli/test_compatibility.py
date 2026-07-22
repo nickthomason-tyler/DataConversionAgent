@@ -180,7 +180,8 @@ def test_mapping_report_renders_pass_and_final_resolution_totals() -> None:
 
     assert "pass 1" in rendered
     assert "resolved cells: 2" in rendered
-    assert "requests: 3" in rendered
+    assert "newly completed rows: 1" in rendered
+    assert "backend requests: 3" in rendered
     assert "fully mapped: 2" in rendered
     assert "partially mapped: 1" in rendered
     assert "unresolved: 1" in rendered
