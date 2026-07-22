@@ -43,9 +43,31 @@ def decision(source: str, match: str | None = "Allowed", confidence: object = 0.
 
 
 def executable(path: Path) -> Path:
-    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    path.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' 'plugins stable false' 'remote_plugin stable false' "
+        "'shell_tool stable false'\n",
+        encoding="utf-8",
+    )
     path.chmod(0o700)
     return path
+
+
+class FeatureInventoryRunner:
+    def __init__(self, *results: subprocess.CompletedProcess[str] | BaseException) -> None:
+        self.results = iter(results)
+        self.calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        result = next(self.results)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def feature_result(stdout: str, returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(["codex", "features", "list"], returncode, stdout, "")
 
 
 def child_request(
@@ -244,10 +266,7 @@ def test_codex_backend_uses_tool_disabled_structured_exec_with_sanitized_environ
     assert ["--sandbox", "read-only"] == argv[argv.index("--sandbox") : argv.index("--sandbox") + 2]
     assert ["--model", "gpt-5.6-sol"] == argv[argv.index("--model") : argv.index("--model") + 2]
     disabled = [argv[index + 1] for index, value in enumerate(argv) if value == "--disable"]
-    assert disabled == list(backends.CODEX_DISABLED_FEATURES)
-    assert {"shell_tool", "unified_exec", "code_mode_host", "workspace_dependencies"} <= set(
-        disabled
-    )
+    assert disabled == ["plugins", "remote_plugin", "shell_tool"]
     assert argv[-1] == "-"
     assert seen["schema"] == _schema(("Allowed", "Other"))
     kwargs = seen["kwargs"]
@@ -262,6 +281,138 @@ def test_codex_backend_uses_tool_disabled_structured_exec_with_sanitized_environ
     assert "CODEX_THREAD_ID" not in kwargs["env"]
     assert "Permits::Type" in kwargs["input"]
     assert "A" in kwargs["input"]
+
+
+def test_codex_backend_dynamically_disables_every_nonremoved_feature_before_inference(
+    tmp_path: Path,
+) -> None:
+    initial = "\n".join(
+        (
+            "plugins stable true",
+            "remote_plugin stable true",
+            "future_capability under development true",
+            "already_off experimental false",
+            "old_capability removed true",
+            "legacy_capability deprecated true",
+        )
+    )
+    verified = "\n".join(
+        (
+            "plugins stable false",
+            "remote_plugin stable false",
+            "future_capability under development false",
+            "already_off experimental false",
+            "old_capability removed true",
+            "legacy_capability deprecated false",
+        )
+    )
+    feature_runner = FeatureInventoryRunner(feature_result(initial), feature_result(verified))
+    inference_calls: list[list[str]] = []
+
+    def inference_runner(argv, **kwargs):
+        inference_calls.append(argv)
+        output = Path(argv[argv.index("--output-last-message") + 1])
+        output.write_text(json.dumps({"mappings": [decision("A")]}), encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    codex = executable(tmp_path / "codex")
+    backend = CodexMappingBackend(
+        codex,
+        "gpt-5.6-sol",
+        runner=inference_runner,
+        feature_runner=feature_runner,
+        retries=0,
+    )
+
+    assert backend.map_batch(request("A"))[0].match == "Allowed"
+
+    assert feature_runner.calls[0][0] == [str(codex), "features", "list"]
+    verification_argv = feature_runner.calls[1][0]
+    expected_disabled = {
+        "plugins",
+        "remote_plugin",
+        "future_capability",
+        "already_off",
+        "legacy_capability",
+    }
+    assert {
+        verification_argv[index + 1]
+        for index, value in enumerate(verification_argv)
+        if value == "--disable"
+    } == expected_disabled
+    assert verification_argv[-2:] == ["features", "list"]
+    outgoing_argv = inference_calls[0]
+    assert {
+        outgoing_argv[index + 1]
+        for index, value in enumerate(outgoing_argv)
+        if value == "--disable"
+    } == expected_disabled
+    assert not expected_disabled - set(outgoing_argv)
+    assert "old_capability" not in outgoing_argv
+
+
+@pytest.mark.parametrize(
+    "feature_result_or_error",
+    [
+        feature_result("not a valid inventory line"),
+        feature_result("", returncode=7),
+        OSError("/secret/path token=do-not-leak"),
+    ],
+    ids=["malformed", "nonzero", "launch-error"],
+)
+def test_codex_feature_inventory_failures_are_redacted_and_precede_inference(
+    tmp_path: Path,
+    feature_result_or_error: subprocess.CompletedProcess[str] | BaseException,
+) -> None:
+    inference_calls = 0
+
+    def inference_runner(*_args, **_kwargs):
+        nonlocal inference_calls
+        inference_calls += 1
+        pytest.fail("unsafe inventory must fail before workbook content reaches inference")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=inference_runner,
+        feature_runner=FeatureInventoryRunner(feature_result_or_error),
+        retries=0,
+    )
+
+    with pytest.raises(BackendError, match="feature safety preflight") as caught:
+        backend.map_batch(request("secret source"))
+
+    rendered = f"{caught.value} {caught.value.__cause__}"
+    assert inference_calls == 0
+    assert "secret source" not in rendered
+    assert "/secret/path" not in rendered
+    assert "do-not-leak" not in rendered
+
+
+def test_codex_feature_preflight_fails_if_a_future_feature_cannot_be_disabled(
+    tmp_path: Path,
+) -> None:
+    inventory = "future_capability under development true"
+    feature_runner = FeatureInventoryRunner(feature_result(inventory), feature_result(inventory))
+    inference_calls = 0
+
+    def inference_runner(*_args, **_kwargs):
+        nonlocal inference_calls
+        inference_calls += 1
+        pytest.fail("an enabled capability must prevent inference")
+
+    backend = CodexMappingBackend(
+        executable(tmp_path / "codex"),
+        "gpt-5.6-sol",
+        runner=inference_runner,
+        feature_runner=feature_runner,
+        retries=0,
+    )
+
+    with pytest.raises(BackendError, match="feature safety preflight"):
+        backend.map_batch(request("secret source"))
+
+    assert inference_calls == 0
 
 
 def test_codex_backend_redacts_timeout_and_process_details(tmp_path: Path) -> None:
@@ -561,6 +712,26 @@ def test_mapping_backend_factory_preserves_anthropic_and_bedrock(
     assert backend.client is client
     assert backend.model_id == expected_model
     assert backend.retries == settings.backend_retries
+
+
+@pytest.mark.live
+def test_live_codex_backend_completes_structured_mapping_smoke() -> None:
+    if os.environ.get("CONVERSION_AGENT_LIVE_CODEX_SECURITY", "").strip() != "1":
+        pytest.skip("Set CONVERSION_AGENT_LIVE_CODEX_SECURITY=1 for the Codex live smoke.")
+
+    backend = CodexMappingBackend(
+        backends.discover_codex_executable(None),
+        "gpt-5.6-sol",
+        retries=0,
+        timeout_seconds=120,
+        batch_size=1,
+    )
+
+    decisions = backend.map_batch(request("Allowed"))
+
+    assert decisions[0].source == "Allowed"
+    assert decisions[0].match in {"Allowed", "Other", None}
+    assert decisions[0].rationale.strip()
 
 
 @pytest.mark.live

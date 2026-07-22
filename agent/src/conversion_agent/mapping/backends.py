@@ -21,29 +21,6 @@ from ..guidance.backends import AnthropicBackendFactory, run_with_retries
 MAX_CANDIDATES = 500
 MAX_CODEX_RESULT_BYTES = 4 * 1024 * 1024
 CODEX_APP_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
-CODEX_DISABLED_FEATURES = (
-    "apps",
-    "auth_elicitation",
-    "browser_use",
-    "browser_use_external",
-    "browser_use_full_cdp_access",
-    "code_mode_host",
-    "computer_use",
-    "hooks",
-    "image_generation",
-    "in_app_browser",
-    "memories",
-    "multi_agent",
-    "plugin_sharing",
-    "shell_snapshot",
-    "shell_tool",
-    "skill_mcp_dependency_install",
-    "skill_search",
-    "tool_call_mcp_elicitation",
-    "tool_suggest",
-    "unified_exec",
-    "workspace_dependencies",
-)
 CODEX_ENV_PASSTHROUGH = frozenset(
     {
         "ALL_PROXY",
@@ -353,6 +330,41 @@ def _codex_environment() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key in CODEX_ENV_PASSTHROUGH}
 
 
+@dataclass(frozen=True)
+class _CodexFeature:
+    name: str
+    status: str
+    enabled: bool
+
+
+def _parse_codex_features(output: str) -> tuple[_CodexFeature, ...]:
+    """Parse ``codex features list`` without assuming a fixed feature catalogue."""
+    if not isinstance(output, str) or not output.strip():
+        raise ValueError("empty feature inventory")
+    features: list[_CodexFeature] = []
+    names: set[str] = set()
+    for line_number, line in enumerate(output.splitlines(), start=1):
+        parts = line.split()
+        if len(parts) < 3 or parts[-1] not in {"true", "false"}:
+            raise ValueError(f"malformed feature inventory line {line_number}")
+        name = parts[0]
+        if not name.replace("_", "").isalnum() or name in names:
+            raise ValueError(f"invalid feature inventory name on line {line_number}")
+        status = " ".join(parts[1:-1])
+        if not status:
+            raise ValueError(f"missing feature status on line {line_number}")
+        features.append(_CodexFeature(name, status, parts[-1] == "true"))
+        names.add(name)
+    return tuple(features)
+
+
+def _feature_preflight_error(reason: str) -> BackendError:
+    """Create a diagnostic-safe error whose cause contains no command output or paths."""
+    error = BackendError("Codex feature safety preflight failed. Re-run with --debug for details.")
+    error.__cause__ = RuntimeError(reason)
+    return error
+
+
 class CodexMappingBackend:
     """Structured mapping adapter for an isolated, read-only Codex CLI process."""
 
@@ -362,6 +374,7 @@ class CodexMappingBackend:
         model_id: str,
         *,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+        feature_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         timeout_seconds: int = 300,
         batch_size: int = 250,
         retries: int = 2,
@@ -370,6 +383,7 @@ class CodexMappingBackend:
         self.executable = _validate_codex_executable(executable)
         self.model_id = model_id
         self.runner = runner
+        self.feature_runner = feature_runner
         self.timeout_seconds = timeout_seconds
         self.batch_size = batch_size
         self.retries = retries
@@ -377,10 +391,11 @@ class CodexMappingBackend:
 
     def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
         _validate_request(request, batch_size=self.batch_size)
+        disabled_features = self._verified_disabled_features()
         prompt = build_batch_prompt(request)
         for attempt in range(self.retries + 1):
             try:
-                result = self._run_once(request, prompt)
+                result = self._run_once(request, prompt, disabled_features)
             except subprocess.TimeoutExpired as exc:
                 if attempt < self.retries:
                     self.sleep(2**attempt)
@@ -412,7 +427,50 @@ class CodexMappingBackend:
             ) from process_error
         raise AssertionError("Codex retry loop exited unexpectedly")
 
-    def _run_once(self, request: MappingBatchRequest, prompt: str) -> _CodexProcessResult:
+    def _feature_inventory(self, argv: list[str]) -> tuple[_CodexFeature, ...]:
+        try:
+            completed = self.feature_runner(
+                argv,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=self.timeout_seconds,
+                shell=False,
+                env=_codex_environment(),
+            )
+        except subprocess.TimeoutExpired:
+            raise _feature_preflight_error("feature inventory command timed out")
+        except OSError:
+            raise _feature_preflight_error("feature inventory command could not start")
+        if completed.returncode != 0:
+            raise _feature_preflight_error("feature inventory command returned a failure status")
+        try:
+            return _parse_codex_features(completed.stdout)
+        except ValueError:
+            raise _feature_preflight_error("feature inventory was malformed")
+
+    def _verified_disabled_features(self) -> tuple[str, ...]:
+        initial = self._feature_inventory([str(self.executable), "features", "list"])
+        # Removed switches can reject explicit overrides because no runtime
+        # capability remains.  Every other recognized feature, including
+        # deprecated and currently-off entries, is forced off so a later
+        # default cannot open a tool boundary between inventory and inference.
+        disabled = tuple(feature.name for feature in initial if feature.status != "removed")
+        verification_argv = [str(self.executable)]
+        for feature in disabled:
+            verification_argv.extend(("--disable", feature))
+        verification_argv.extend(("features", "list"))
+        verified = self._feature_inventory(verification_argv)
+        verified_by_name = {feature.name: feature for feature in verified}
+        if any(name not in verified_by_name for name in disabled):
+            raise _feature_preflight_error("verified feature inventory was incomplete")
+        if any(feature.enabled and feature.status != "removed" for feature in verified):
+            raise _feature_preflight_error("verified feature inventory retained an enabled feature")
+        return disabled
+
+    def _run_once(
+        self, request: MappingBatchRequest, prompt: str, disabled_features: tuple[str, ...]
+    ) -> _CodexProcessResult:
         with TemporaryDirectory(prefix="conversion-agent-codex-") as temporary:
             root = Path(temporary)
             schema_path = root / "schema.json"
@@ -431,7 +489,7 @@ class CodexMappingBackend:
                 "--ignore-user-config",
                 "--strict-config",
             ]
-            for feature in CODEX_DISABLED_FEATURES:
+            for feature in disabled_features:
                 argv.extend(("--disable", feature))
             argv.extend(
                 [

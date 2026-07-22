@@ -145,9 +145,10 @@ def _replace_destination_with_stale_content(path: Path, kind: str) -> None:
         else:
             cell.set("t", "inlineStr")
             inline = etree.SubElement(cell, f"{{{writeback.NS_MAIN}}}is")
-            text = etree.SubElement(inline, f"{{{writeback.NS_MAIN}}}t")
-            text.text = "   " if kind == "whitespace" else "human value"
-            text.set(f"{{{writeback.NS_XML}}}space", "preserve")
+            if kind != "empty-inline":
+                text = etree.SubElement(inline, f"{{{writeback.NS_MAIN}}}t")
+                text.text = "   " if kind == "whitespace" else "human value"
+                text.set(f"{{{writeback.NS_XML}}}space", "preserve")
         return etree.tostring(root, xml_declaration=True, encoding="UTF-8")
 
     _rewrite_package(path, mutate)
@@ -160,7 +161,7 @@ def test_write_refuses_input_as_output(tmp_path: Path) -> None:
         writeback.write(model, str(path))
 
 
-@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace"])
+@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace", "empty-inline"])
 def test_write_fails_on_stale_occupied_destination_cells(tmp_path: Path, stale_kind: str) -> None:
     source, model = _crosswalk(tmp_path)
     output = tmp_path / "out.xlsx"
@@ -172,7 +173,7 @@ def test_write_fails_on_stale_occupied_destination_cells(tmp_path: Path, stale_k
     assert not output.exists()
 
 
-@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace"])
+@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace", "empty-inline"])
 def test_overwrite_explicitly_replaces_stale_destination_cells(
     tmp_path: Path, stale_kind: str
 ) -> None:

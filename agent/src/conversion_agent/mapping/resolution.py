@@ -230,10 +230,12 @@ class ResolutionEngine:
             for row in section.rows:
                 destination_count = len(section.dst_cols)
                 existing_values = tuple(
-                    row.existing[index].strip() if index < len(row.existing) else ""
+                    row.existing[index] if index < len(row.existing) else ""
                     for index in range(destination_count)
                 )
-                preexisting = tuple(bool(value) for value in existing_values)
+                preexisting = tuple(
+                    row.destination_is_occupied(index) for index in range(destination_count)
+                )
                 if all(preexisting):
                     continue
                 accepted: list[DeterministicPart | MappingDecision | _ExistingPart | None] = [
@@ -241,8 +243,11 @@ class ResolutionEngine:
                 ] * destination_count
                 valid_existing = True
                 for index, value in enumerate(existing_values):
-                    if not value:
+                    if not preexisting[index]:
                         continue
+                    if row.destination_is_formula(index) or not value:
+                        valid_existing = False
+                        break
                     candidates = (
                         _nonblank_candidates(section.dest_lists[index])
                         if index < len(section.dest_lists)

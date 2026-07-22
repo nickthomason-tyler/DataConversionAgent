@@ -328,6 +328,57 @@ def test_valid_preexisting_cascade_values_are_immutable_dependencies(
     assert [report.resolved_cells for report in summary.passes] == [1, 0]
 
 
+def test_exact_preexisting_value_with_trailing_space_is_an_immutable_dependency() -> None:
+    section, row = cascading_section("Legacy permit")
+    section.dest_lists[0] = ["Parent ", "Other"]
+    section.cascade = {"Parent ": ["Commercial"], "Other": ["Residential"]}
+    row.existing = ("Parent ", "")
+    row.existing_occupied = (True, False)
+    backend = FakeBackend([(MappingDecision("Legacy permit", "Commercial", 0.8, "exact parent"),)])
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert backend.requests[0].stage == "child"
+    assert backend.requests[0].dependencies == {"Legacy permit": "Parent "}
+    assert section.proposals[row.row_idx].dest == ("", "Commercial")
+
+
+def test_leading_space_never_matches_a_trailing_space_candidate() -> None:
+    section, row = cascading_section("Legacy permit")
+    section.dest_lists[0] = ["Parent "]
+    section.cascade = {"Parent ": ["Commercial"]}
+    row.existing = (" Parent ", "")
+    row.existing_occupied = (True, False)
+    backend = FakeBackend([])
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert backend.requests == []
+    assert section.proposals == {}
+    assert summary.fully_mapped_rows == 0
+
+
+@pytest.mark.parametrize(
+    ("existing", "is_formula"),
+    [("   ", False), ("", True), ("", False)],
+    ids=["whitespace", "uncached-formula", "empty-inline-string"],
+)
+def test_physically_occupied_invalid_parent_blocks_resolution(
+    existing: str, is_formula: bool
+) -> None:
+    section, row = cascading_section("Legacy permit")
+    row.existing = (existing, "")
+    row.existing_occupied = (True, False)
+    row.existing_formulas = (is_formula, False)
+    backend = FakeBackend([])
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert backend.requests == []
+    assert section.proposals == {}
+    assert summary.fully_mapped_rows == 0
+
+
 def test_token_map_is_copied_and_seeds_deterministic_values_without_backend_request() -> None:
     section = single_section("permitcode")
     section.dest_lists = [["Building Permit"]]

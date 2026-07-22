@@ -3,12 +3,65 @@
 from __future__ import annotations
 
 import json
+import zipfile
 
 import openpyxl
+from lxml import etree
 
 from conversion_agent.core.errors import WorkbookError
 
 from .model import CrosswalkWorkbook, Section, SourceRow
+
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS_PKGREL = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _sheet_paths(package: zipfile.ZipFile) -> dict[str, str]:
+    workbook = etree.fromstring(package.read("xl/workbook.xml"))
+    relationships = etree.fromstring(package.read("xl/_rels/workbook.xml.rels"))
+    targets = {
+        relationship.get("Id"): relationship.get("Target")
+        for relationship in relationships.findall(f"{{{NS_PKGREL}}}Relationship")
+    }
+    paths: dict[str, str] = {}
+    for sheet in workbook.findall(f"{{{NS_MAIN}}}sheets/{{{NS_MAIN}}}sheet"):
+        target = targets[sheet.get(f"{{{NS_REL}}}id")]
+        if target.startswith("/"):
+            target = target.lstrip("/")
+        elif not target.startswith("xl/"):
+            target = "xl/" + target.lstrip("/")
+        paths[sheet.get("name")] = target
+    return paths
+
+
+def _physical_cells(path: str) -> dict[str, dict[str, tuple[bool, bool]]]:
+    """Return XML-level ``cell ref -> (occupied, formula)`` metadata by sheet."""
+    metadata: dict[str, dict[str, tuple[bool, bool]]] = {}
+    with zipfile.ZipFile(path) as package:
+        for sheet_name, sheet_path in _sheet_paths(package).items():
+            root = etree.fromstring(package.read(sheet_path))
+            cells: dict[str, tuple[bool, bool]] = {}
+            for cell in root.findall(f".//{{{NS_MAIN}}}c"):
+                ref = cell.get("r")
+                if ref is None:
+                    continue
+                formula = cell.find(f"{{{NS_MAIN}}}f") is not None
+                occupied = formula or any(
+                    cell.find(f"{{{NS_MAIN}}}{tag}") is not None for tag in ("v", "is")
+                )
+                if occupied:
+                    cells[ref] = (True, formula)
+            metadata[sheet_name] = cells
+    return metadata
+
+
+def _column_letter(column: int) -> str:
+    letters = ""
+    while column:
+        column, remainder = divmod(column - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
 
 
 def _parse_lookup_spec(wb) -> dict:
@@ -60,7 +113,12 @@ def _spec_counts(spec: dict) -> dict[str, dict[str, tuple[int, int]]]:
     return counts_by_tab
 
 
-def _parse_visible_tab(ws, tab: str, spec_counts: dict[str, tuple[int, int]]) -> list[Section]:
+def _parse_visible_tab(
+    ws,
+    tab: str,
+    spec_counts: dict[str, tuple[int, int]],
+    physical_cells: dict[str, tuple[bool, bool]],
+) -> list[Section]:
     rows = list(ws.iter_rows(values_only=True))
     sections: list[Section] = []
     i = 0
@@ -109,10 +167,22 @@ def _parse_visible_tab(ws, tab: str, spec_counts: dict[str, tuple[int, int]]) ->
                 if not any(src):
                     continue
                 dst = tuple(
-                    str(dr[c - 1]).strip() if c - 1 < len(dr) and dr[c - 1] is not None else ""
+                    str(dr[c - 1]) if c - 1 < len(dr) and dr[c - 1] is not None else ""
                     for c in dst_cols
                 )
-                sec.rows.append(SourceRow(row_idx=k + 1, values=src, existing=dst))
+                cell_metadata = tuple(
+                    physical_cells.get(f"{_column_letter(column)}{k + 1}", (False, False))
+                    for column in dst_cols
+                )
+                sec.rows.append(
+                    SourceRow(
+                        row_idx=k + 1,
+                        values=src,
+                        existing=dst,
+                        existing_occupied=tuple(item[0] for item in cell_metadata),
+                        existing_formulas=tuple(item[1] for item in cell_metadata),
+                    )
+                )
             if sec.rows:
                 sections.append(sec)
             i = j
@@ -144,6 +214,7 @@ def _parse_hidden_tab(ws) -> dict[str, tuple[list[list[str]], dict[str, list[str
 
 
 def load(path: str) -> CrosswalkWorkbook:
+    physical_by_sheet = _physical_cells(path)
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     model = CrosswalkWorkbook(path=path, spec=_parse_lookup_spec(wb))
     counts_by_tab = _spec_counts(model.spec)
@@ -154,7 +225,9 @@ def load(path: str) -> CrosswalkWorkbook:
     for name in wb.sheetnames:
         if name.endswith("Hidden") or name == "LookupSpec":
             continue
-        for sec in _parse_visible_tab(wb[name], name, counts_by_tab.get(name, {})):
+        for sec in _parse_visible_tab(
+            wb[name], name, counts_by_tab.get(name, {}), physical_by_sheet.get(name, {})
+        ):
             lists = hidden.get(name, {}).get(sec.title)
             if lists:
                 sec.dest_lists, sec.cascade = lists

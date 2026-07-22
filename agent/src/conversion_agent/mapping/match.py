@@ -213,7 +213,7 @@ def run(section: Section, max_level: int = 3, token_map: dict[str, str] | None =
     if not section.dest_lists:
         return
     for row in section.rows:
-        if any(v.strip() for v in row.existing):
+        if row.has_occupied_destination():
             continue  # already mapped by a human — never overwrite
         parts = resolve_row_parts(section, row, token_map, max_level=max_level)
         if not parts or any(part is None for part in parts):
@@ -232,7 +232,7 @@ def run(section: Section, max_level: int = 3, token_map: dict[str, str] | None =
 
 def stats(section: Section) -> dict:
     total = len(section.rows)
-    pre = sum(1 for r in section.rows if any(v.strip() for v in r.existing))
+    pre = sum(1 for r in section.rows if r.has_occupied_destination())
     auto = len(section.proposals)
     return {
         "section": section.key,

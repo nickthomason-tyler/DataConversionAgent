@@ -45,8 +45,7 @@ def build_report(
     """Summarize a completed in-memory mapping model before write verification."""
     rows = sum(len(section.rows) for section in model.sections)
     premapped = sum(
-        sum(any(value.strip() for value in row.existing) for row in section.rows)
-        for section in model.sections
+        sum(row.has_occupied_destination() for row in section.rows) for section in model.sections
     )
     model_proposed = sum(
         sum(
@@ -70,10 +69,8 @@ def build_report(
             proposal = section.proposals.get(row.row_idx)
             proposed = proposal.dest if proposal is not None else ()
             populated = [
-                bool(
-                    (row.existing[index] if index < len(row.existing) else "").strip()
-                    or (proposed[index] if index < len(proposed) else "").strip()
-                )
+                row.destination_is_occupied(index)
+                or bool((proposed[index] if index < len(proposed) else "").strip())
                 for index in range(len(section.dst_cols))
             ]
             if populated and all(populated):

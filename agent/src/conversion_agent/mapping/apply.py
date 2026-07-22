@@ -44,7 +44,7 @@ def apply_typed(model, proposals: ProposalDocument) -> ProposalApplicationReport
             continue
 
         for row in rows:
-            if any(value.strip() for value in row.existing) or row.row_idx in section.proposals:
+            if row.has_occupied_destination() or row.row_idx in section.proposals:
                 rejected.append(ProposalRejection(proposal.source, "already mapped"))
                 continue
 

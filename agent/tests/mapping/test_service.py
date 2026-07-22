@@ -168,6 +168,88 @@ def test_service_forwards_token_map_to_llm_deterministic_seeding(monkeypatch, tm
     assert report.model_proposed == 0
 
 
+def test_service_never_calls_backend_or_writes_a_formula_occupied_destination(
+    monkeypatch, tmp_path
+) -> None:
+    row = SourceRow(
+        row_idx=2,
+        values=("Unknown",),
+        existing=("",),
+        existing_occupied=(True,),
+        existing_formulas=(True,),
+    )
+    section = Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2],
+        notes_col=None,
+        header_row=1,
+        rows=[row],
+        dest_lists=[["Allowed"]],
+    )
+    model = CrosswalkWorkbook("input.xlsx", {"modules": {}}, [section])
+    backend = SimpleNamespace(
+        batch_size=250,
+        map_batch=lambda _: pytest.fail("occupied destinations must not reach the backend"),
+    )
+    written_models: list[CrosswalkWorkbook] = []
+
+    monkeypatch.setattr(service, "load_validated_workbook", lambda _: model)
+    monkeypatch.setattr(
+        service.writeback,
+        "write",
+        lambda current, *_args, **_kwargs: (
+            written_models.append(current) or WriteReport(0, 0, 0, 0)
+        ),
+    )
+
+    report = service.MappingService(backend_factory=SimpleNamespace(create=lambda: backend)).run(
+        service.MappingRequest(Path("input.xlsx"), tmp_path / "output.xlsx", use_llm=True)
+    )
+
+    assert written_models == [model]
+    assert section.proposals == {}
+    assert report.model_proposed == 0
+    assert report.deterministic == 0
+
+
+def test_deterministic_service_does_not_propose_into_an_occupied_empty_inline_cell(
+    monkeypatch, tmp_path
+) -> None:
+    row = SourceRow(
+        row_idx=2,
+        values=("Allowed",),
+        existing=("",),
+        existing_occupied=(True,),
+    )
+    section = Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2],
+        notes_col=None,
+        header_row=1,
+        rows=[row],
+        dest_lists=[["Allowed"]],
+    )
+    model = CrosswalkWorkbook("input.xlsx", {"modules": {}}, [section])
+
+    monkeypatch.setattr(service, "load_validated_workbook", lambda _: model)
+    monkeypatch.setattr(
+        service.writeback,
+        "write",
+        lambda *_args, **_kwargs: WriteReport(0, 0, 0, 0),
+    )
+
+    report = service.MappingService().run(
+        service.MappingRequest(Path("input.xlsx"), tmp_path / "output.xlsx")
+    )
+
+    assert section.proposals == {}
+    assert report.deterministic == 0
+
+
 def test_build_report_classifies_all_rows_by_effective_destinations() -> None:
     section = Section(
         tab="Permits",

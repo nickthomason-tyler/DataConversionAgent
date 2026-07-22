@@ -53,6 +53,24 @@ def test_accepts_valid_proposal_and_rejects_already_mapped_source() -> None:
     assert rejected.rejected[0].reason == "already mapped"
 
 
+def test_rejects_proposal_for_physically_occupied_destination_without_a_value() -> None:
+    model = _model()
+    model.sections[0].rows[0].existing_occupied = (True,)
+    proposal = validate_proposal_document(
+        {
+            "proposals": [
+                {"tab": "Permits", "section": "Type", "source": ["Known"], "dest": ["Allowed"]}
+            ]
+        }
+    )
+
+    report = apply_typed(model, proposal)
+
+    assert report.accepted == ()
+    assert report.rejected[0].reason == "already mapped"
+    assert model.sections[0].proposals == {}
+
+
 def test_validate_proposals_parses_the_external_payload_before_applying_it() -> None:
     report = validate_proposals(
         _model(),

@@ -81,17 +81,20 @@ The mapping adapter discovers Codex in this order: the executable set by
 fails.
 
 Codex mapping uses **tool-disabled structured inference**. Each request runs
-with strict configuration, ignores user/project rules and user configuration,
-disables shell, unified execution, code-mode host access, workspace dependency
-inspection, memories, browser/computer control, apps, and related discovery
-tools, and still retains the read-only sandbox as defense in depth. The child
-process receives a **sanitized subprocess environment** containing only the
-home/auth and network/transport values needed by the Codex CLI; arbitrary
-project and host environment variables are not inherited. The stable disabled
-feature set is fail-closed: a Codex CLI that does not recognize the required
-controls exits instead of silently running with a weaker boundary. Desktop
-ChatGPT authentication remains owned by Codex and is neither read nor copied by
-the mapping application.
+`codex features list` before sending workbook content, dynamically disables
+every recognized non-removed feature (including `plugins`, `remote_plugin`,
+shell/unified execution, browser/computer control, and future features), and
+then verifies that the outgoing inventory has no enabled non-removed feature.
+Removed entries are skipped because they expose no runtime capability and their
+obsolete flags can be rejected by newer CLIs. A failed or malformed inventory,
+or any feature that remains enabled, stops the request before inference. The
+verified invocation uses strict configuration, ignores user/project rules and
+user configuration, and retains the read-only sandbox as defense in depth. The
+child process receives a **sanitized subprocess environment** containing only
+the home/auth and network/transport values needed by the Codex CLI; arbitrary
+project and host environment variables are not inherited. Desktop ChatGPT
+authentication remains owned by Codex and is neither read nor copied by the
+mapping application.
 
 ## Project layout
 
