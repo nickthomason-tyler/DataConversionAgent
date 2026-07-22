@@ -1,7 +1,7 @@
 # Multi-Pass Codex Mapping Design
 
-**Date:** 2026-07-21  
-**Status:** Approved design, pending written-spec review  
+**Date:** 2026-07-21
+**Status:** Approved design, pending written-spec review
 **Scope:** Shared mapping core and mapping CLI only
 
 ## Context
