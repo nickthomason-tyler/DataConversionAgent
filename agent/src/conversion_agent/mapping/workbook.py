@@ -11,8 +11,8 @@ from lxml import etree
 from conversion_agent.core.errors import WorkbookError
 
 from .model import CrosswalkWorkbook, Section, SourceRow
+from .ooxml import NS_MAIN, cell_is_occupied
 
-NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_PKGREL = "http://schemas.openxmlformats.org/package/2006/relationships"
 
@@ -47,10 +47,7 @@ def _physical_cells(path: str) -> dict[str, dict[str, tuple[bool, bool]]]:
                 if ref is None:
                     continue
                 formula = cell.find(f"{{{NS_MAIN}}}f") is not None
-                occupied = formula or any(
-                    cell.find(f"{{{NS_MAIN}}}{tag}") is not None for tag in ("v", "is")
-                )
-                if occupied:
+                if cell_is_occupied(cell):
                     cells[ref] = (True, formula)
             metadata[sheet_name] = cells
     return metadata

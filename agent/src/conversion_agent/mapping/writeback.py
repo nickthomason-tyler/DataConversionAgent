@@ -26,8 +26,8 @@ from lxml import etree
 from conversion_agent.core.errors import OutputError
 
 from .model import CellEdit, CrosswalkWorkbook, WriteReport
+from .ooxml import NS_MAIN, cell_is_occupied as _xml_cell_is_occupied
 
-NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_PKGREL = "http://schemas.openxmlformats.org/package/2006/relationships"
 NS_XML = "http://www.w3.org/XML/1998/namespace"
@@ -164,7 +164,7 @@ def _cell_is_occupied(sheet_root, ref: str) -> bool:
     for cell in sheet_root.findall(f".//{{{NS_MAIN}}}c"):
         if cell.get("r") != ref:
             continue
-        return any(cell.find(f"{{{NS_MAIN}}}{tag}") is not None for tag in ("f", "v", "is"))
+        return _xml_cell_is_occupied(cell)
     return False
 
 
