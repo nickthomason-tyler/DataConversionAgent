@@ -204,9 +204,11 @@ def format_mapping_report(report: MappingReport) -> str:
             f"  pass {item.number}: resolved cells: {item.resolved_cells}; "
             f"newly completed rows: {item.completed_rows}; "
             f"deferred rows: {item.deferred_rows}; backend requests: {item.backend_requests}"
+            + (f"; waiting on a related row: {item.held_rows}" if item.held_rows else "")
         )
         for item in report.pass_reports
     )
+    lines.extend(f"  linked: {section} uses {related}" for section, related in report.links)
     lines.extend(
         (
             f"  fully mapped: {report.fully_mapped}",

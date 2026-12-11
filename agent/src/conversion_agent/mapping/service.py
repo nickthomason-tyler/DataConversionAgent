@@ -47,6 +47,7 @@ class MappingReport:
     ledger_hits: int = 0
     live_decisions: int = 0
     failed_decisions: int = 0
+    links: tuple[tuple[str, str], ...] = ()
 
 
 def _has_value(proposal) -> bool:
@@ -135,6 +136,7 @@ def build_report(
         ledger_hits=resolution.ledger_hits if resolution is not None else 0,
         live_decisions=resolution.live_decisions if resolution is not None else 0,
         failed_decisions=resolution.failed_decisions if resolution is not None else 0,
+        links=resolution.links if resolution is not None else (),
     )
 
 
@@ -184,7 +186,7 @@ class MappingService:
                 token_map=request.token_map,
                 ledger=ledger,
                 min_confidence=request.min_confidence,
-            ).resolve(selected, source_system)
+            ).resolve(selected, source_system, reference=model)
         else:
             for section in selected.sections:
                 match.run(section, token_map=request.token_map)
@@ -207,6 +209,10 @@ class MappingService:
                     "output": {"path": str(request.output_path)},
                     "project": request.project_id,
                     "sections_filter": list(request.sections),
+                    "links": [
+                        {"section": section, "related": related}
+                        for section, related in report.links
+                    ],
                     "ledger": {
                         "path": str(request.ledger_path) if request.ledger_path else None,
                         "hits": report.ledger_hits,

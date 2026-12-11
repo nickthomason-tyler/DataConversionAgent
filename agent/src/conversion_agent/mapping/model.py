@@ -96,6 +96,8 @@ class PassReport:
     completed_rows: int
     deferred_rows: int
     backend_requests: int
+    # Rows not asked this pass because a related section had not decided yet.
+    held_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,8 @@ class ResolutionSummary:
     halted: str | None = None
     ledger_hits: int = 0
     live_decisions: int = 0
+    # (section, related section) pairs whose decisions were carried across.
+    links: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

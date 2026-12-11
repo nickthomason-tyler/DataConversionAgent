@@ -172,6 +172,28 @@ On two-column sections the note names the blocking part
 row carries one of these codes, so the notes column can be filtered into a
 review list.
 
+### Decisions carried between sections
+
+A fee section lists the legacy permit type, its sub type and the fee. The type
+section on the same tab lists the same type and sub type. When one section's
+source columns extend another's like this, the mapper links them:
+
+- Rows of the longer section wait until the related row is decided, whether a
+  person filled it, an exact match claimed it, or the model answered (or
+  declined) it.
+- The related decision is sent with each row as `related`, for example
+  `{"Permit Type": "Building Commercial", "Work Class": null}`. `null` means the
+  related section found no match. It is context for the model, not a
+  restriction on the pick list.
+- The related decision is part of the ledger key. Change how a legacy type is
+  mapped and its fee rows are asked again; leave it alone and they are reused.
+
+The report lists each link (`linked: Permits::Permit Fee Type uses
+Permits::Permit Type Class`) and, per pass, how many rows were waiting. With
+`--sections`, a related section that is not being mapped still supplies
+whatever the workbook holds for it. Pending requests written by `--answers`
+show the same `related` values.
+
 ### Answering from a file instead of a live model
 
 `--answers answers.jsonl` takes decisions from a file. This lets an agent
@@ -179,8 +201,8 @@ session or a person act as the model while every answer still passes the
 pick-list and cascade checks. One JSON object per line:
 
 ```json
-{"section": "Permits::Permit Fee Type", "stage": "parent", "source": "dsdsp | SIGN PERMIT | SIGN FEE", "match": "Sign", "confidence": 0.9, "rationale": "Sign permit fee schedule"}
-{"section": "Permits::Permit Fee Type", "stage": "child", "source": "dsdsp | SIGN PERMIT | SIGN FEE", "dependency": "Sign", "match": null, "confidence": 0.4, "flag": "USER INPUT NEEDED", "rationale": "two fees fit"}
+{"section": "Permits::Permit Fee Type", "stage": "parent", "source": "SGN | SIGN PERMIT | SIGN FEE", "match": "Sign", "confidence": 0.9, "rationale": "Sign permit fee schedule"}
+{"section": "Permits::Permit Fee Type", "stage": "child", "source": "SGN | SIGN PERMIT | SIGN FEE", "dependency": "Sign", "match": null, "confidence": 0.4, "flag": "USER INPUT NEEDED", "rationale": "two fees fit"}
 ```
 
 `stage` is `single` for one-column sections, otherwise `parent` then `child`;

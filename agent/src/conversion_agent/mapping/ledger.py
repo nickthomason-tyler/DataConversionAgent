@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -59,6 +59,16 @@ def context_fingerprint(
     document = json.dumps(
         [prompt, list(candidates), list(source_headers), target_header], ensure_ascii=False
     )
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()[:16]
+
+
+def related_fingerprint(
+    context: str, related_section: str | None, related: Mapping[str, str | None] | None
+) -> str:
+    """Extend a context with what a related section decided for the same legacy record."""
+    if related is None:
+        return context
+    document = json.dumps([context, related_section, list(related.items())], ensure_ascii=False)
     return hashlib.sha256(document.encode("utf-8")).hexdigest()[:16]
 
 

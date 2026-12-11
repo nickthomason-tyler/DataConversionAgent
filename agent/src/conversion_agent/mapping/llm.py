@@ -37,6 +37,11 @@ Each request is a JSON object:
 - dependency (on an item, when present): in stage "child" it is the parent destination value
   already chosen for that row, so pick the child that fits both the source and that parent. In
   stage "parent" it is a child value already fixed for that row, so pick a compatible parent.
+- related_section and related (on an item, when present): the same legacy record was already
+  mapped in related_section, and related gives that result as destination column -> value, with
+  null where no match was found there. Treat it as evidence of what the legacy record is, and
+  keep your answer consistent with it. It is context, not a candidate: it does not replace
+  reading the source, and match must still come from candidates.
 - candidates: the complete list of allowed values for target_column.
 
 Rules:

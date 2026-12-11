@@ -64,6 +64,12 @@ class MappingBatchRequest:
     source_values: tuple[tuple[str, ...], ...] = field(default=())
     source_headers: tuple[str, ...] = field(default=())
     target_header: str | None = None
+    # What ``related_section`` decided for the same legacy record, per source:
+    # destination column header -> value, or None where it found no match.
+    # Unlike the fields above this is part of the question, so it is also part
+    # of the ledger key.
+    related: Mapping[str, Mapping[str, str | None]] = field(default_factory=dict)
+    related_section: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +170,11 @@ def _validate_request(request: MappingBatchRequest, *, batch_size: int | None = 
         raise WorkbookError(
             f"Invalid model proposal batch for {request.section_key}: child dependencies must "
             "match the exact pending sources"
+        )
+    if not set(request.related) <= set(request.sources):
+        raise WorkbookError(
+            f"Invalid model proposal batch for {request.section_key}: related decisions must "
+            "belong to the pending sources"
         )
     if not request.candidates or any(
         not isinstance(candidate, str) or not candidate.strip() for candidate in request.candidates
@@ -321,6 +332,8 @@ def _wire_items(request: MappingBatchRequest) -> list[dict[str, object]]:
         dependency = request.dependencies.get(source)
         if dependency is not None:
             item["dependency"] = dependency
+        if source in request.related:
+            item["related"] = dict(request.related[source])
         items.append(item)
     return items
 
@@ -348,6 +361,8 @@ def build_batch_prompt(request: MappingBatchRequest) -> str:
     }
     if request.target_header:
         document["target_column"] = request.target_header
+    if request.related and request.related_section:
+        document["related_section"] = request.related_section
     document["items"] = _wire_items(request)
     document["candidates"] = request.candidates
     return f"{_BATCH_INSTRUCTION}\nRequest:\n" + json.dumps(document, ensure_ascii=False)

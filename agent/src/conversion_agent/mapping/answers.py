@@ -104,6 +104,8 @@ class AnswerFileBackend:
                 item["values"] = dict(zip(request.source_headers, request.source_values[index]))
             if dependency is not None:
                 item["dependency"] = dependency
+            if source in request.related:
+                item["related"] = dict(request.related[source])
             if refused and answer is not None:
                 item["refused"] = answer.match
                 reason = f"answer {answer.match!r} is not an allowed value for this row"
@@ -115,6 +117,8 @@ class AnswerFileBackend:
             document: dict[str, Any] = {"section": request.section_key, "stage": request.stage}
             if request.target_header:
                 document["target_column"] = request.target_header
+            if request.related_section and any("related" in item for item in open_items):
+                document["related_section"] = request.related_section
             document["candidates"] = list(request.candidates)
             document["items"] = open_items
             self._pending.append(document)

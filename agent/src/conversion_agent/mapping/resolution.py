@@ -17,7 +17,8 @@ from .backends import (
     prompt_fingerprint,
     validate_batch_result,
 )
-from .ledger import DecisionKey, context_fingerprint
+from .ledger import DecisionKey, context_fingerprint, related_fingerprint
+from .links import SectionLink, find_links
 from .match import DeterministicPart, _child_candidates, _nonblank_candidates, resolve_row_parts
 from .model import (
     CrosswalkWorkbook,
@@ -46,6 +47,9 @@ MAX_CONSECUTIVE_BACKEND_ERRORS = 3
 MAX_CONSECUTIVE_REJECTIONS = 10
 _Stage = Literal["single", "parent", "child"]
 _UniqueKey = tuple[str, str | None]  # (joined source text, dependency)
+# The next thing to ask about a row: stage, candidates, destination index, dependency.
+_Question = tuple[_Stage, tuple[str, ...], int, str | None]
+_Related = dict[str, str | None]  # related destination header -> decided value
 
 
 class _Unevaluated(MappingDecision):
@@ -138,17 +142,31 @@ class ResolutionEngine:
         self._ledger_hits = 0
         self._live = 0
         self._prompt = ""
+        self._links: dict[str, SectionLink] = {}
+        self._related_rows: dict[str, dict[tuple[str, ...], SourceRow]] = {}
+        self._states: dict[tuple[str, int], _RowState] = {}
         self._model_label = str(getattr(backend, "model_id", None) or type(backend).__name__)
 
-    def resolve(self, model: CrosswalkWorkbook, source_system: str | None) -> ResolutionSummary:
+    def resolve(
+        self,
+        model: CrosswalkWorkbook,
+        source_system: str | None,
+        *,
+        reference: CrosswalkWorkbook | None = None,
+    ) -> ResolutionSummary:
+        """Map ``model``; ``reference`` is the whole workbook when ``model`` is a selection."""
         states = self._seed_states(model, self.token_map)
         reports: list[PassReport] = []
         self._prompt = prompt_fingerprint(source_system)
+        self._links = find_links(model.sections, (reference or model).sections)
+        self._related_rows = {}
+        self._states = {(state.section.key, state.row.row_idx): state for state in states}
 
         for number in range(1, self.max_passes + 1):
             report = self._run_pass(states, model, source_system, number)
             reports.append(report)
-            if report.resolved_cells == 0:
+            # A pass that only waited on related rows has still unblocked the next one.
+            if report.resolved_cells == 0 and report.held_rows == 0:
                 break
 
         self._finalize(states)
@@ -169,7 +187,68 @@ class ResolutionEngine:
             halted=self._halted,
             ledger_hits=self._ledger_hits,
             live_decisions=self._live,
+            links=tuple((key, link.related.key) for key, link in self._links.items()),
         )
+
+    @staticmethod
+    def _question(state: _RowState, before: tuple) -> _Question | None:
+        """What to ask next about a row, or None when nothing more will be asked."""
+        section = state.section
+        if len(before) == 1:
+            if before[0] is None and not state.attempted[0]:
+                candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
+                if candidates:
+                    return "single", candidates, 0, None
+            return None
+        parent = _accepted_value(before[0])
+        if parent is None:
+            if before[0] is None and not state.attempted[0]:
+                candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
+                child = _accepted_value(before[1])
+                if child is not None:
+                    candidates = tuple(_parent_candidates_for_child(section, child))
+                if candidates:
+                    return "parent", candidates, 0, child
+            return None
+        if before[1] is not None or state.last_child_parent == parent:
+            return None
+        candidates = tuple(_child_candidates(section, parent))
+        return ("child", candidates, 1, parent) if candidates else None
+
+    def _related(
+        self,
+        link: SectionLink,
+        state: _RowState,
+        snapshot: dict[int, tuple],
+        questions: dict[int, _Question],
+    ) -> tuple[bool, _Related] | None:
+        """The related section's decision for this row's legacy record, and whether it is open."""
+        section = link.related
+        rows = self._related_rows.get(section.key)
+        if rows is None:
+            rows = {}
+            for candidate in section.rows:
+                rows.setdefault(tuple(candidate.values), candidate)
+            self._related_rows[section.key] = rows
+        row = rows.get(tuple(state.row.values[: link.width]))
+        if row is None:
+            return None
+        other = self._states.get((section.key, row.row_idx))
+        proposal = section.proposals.get(row.row_idx)
+        values: _Related = {}
+        for index in range(len(section.dst_cols)):
+            value: str | None = None
+            if other is not None:
+                value = _accepted_value(snapshot[id(other)][index])
+            elif row.destination_is_occupied(index):
+                value = row.existing[index] if index < len(row.existing) else None
+            elif proposal is not None and index < len(proposal.dest):
+                value = proposal.dest[index]
+            header = section.dst_headers[index] if index < len(section.dst_headers) else ""
+            if not header or header in values:
+                header = f"{header or 'column'} {index + 1}"
+            values[header] = value or None
+        return other is not None and id(other) in questions, values
 
     def _run_pass(
         self,
@@ -179,9 +258,19 @@ class ResolutionEngine:
         number: int,
     ) -> PassReport:
         snapshot = {id(state): tuple(state.accepted) for state in states}
+        # Decided for every row before any section is asked, so what a row waits
+        # for or is told does not depend on the order sections are processed in.
+        questions: dict[int, _Question] = {}
+        for state in states:
+            question = self._question(state, snapshot[id(state)])
+            if question is not None:
+                questions[id(state)] = question
         resolved_cells = 0
         requests = 0
+        held = 0
         for section in model.sections:
+            link = self._links.get(section.key)
+            related_for: dict[_UniqueKey, _Related] = {}
             # Rows are grouped by request context, then by identical
             # (source, dependency): one decision serves every such row.
             groups: dict[
@@ -200,30 +289,19 @@ class ResolutionEngine:
                 group.setdefault((_source(state.row), dependency), []).append((state, part_index))
 
             for state in states:
-                if state.section is not section:
+                if state.section is not section or id(state) not in questions:
                     continue
-                before = snapshot[id(state)]
-                if len(before) == 1:
-                    if before[0] is None and not state.attempted[0]:
-                        candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
-                        if candidates:
-                            pend("single", candidates, state, 0, None)
-                    continue
-                parent = _accepted_value(before[0])
-                if parent is None:
-                    if before[0] is None and not state.attempted[0]:
-                        candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
-                        child = _accepted_value(before[1])
-                        if child is not None:
-                            candidates = tuple(_parent_candidates_for_child(section, child))
-                        if candidates:
-                            pend("parent", candidates, state, 0, child)
-                    continue
-                if before[1] is not None or state.last_child_parent == parent:
-                    continue
-                candidates = tuple(_child_candidates(section, parent))
-                if candidates:
-                    pend("child", candidates, state, 1, parent)
+                stage, candidates, part_index, dependency = questions[id(state)]
+                related = self._related(link, state, snapshot, questions) if link else None
+                if related is not None:
+                    still_open, values = related
+                    # On the last allowed pass a row is asked with what is known
+                    # rather than left unasked.
+                    if still_open and number < self.max_passes:
+                        held += 1
+                        continue
+                    related_for.setdefault((_source(state.row), dependency), values)
+                pend(stage, candidates, state, part_index, dependency)
 
             for (stage, candidates, _), unique in groups.items():
 
@@ -244,10 +322,15 @@ class ResolutionEngine:
 
                 ordered = sorted(unique, key=lambda key: (key[0].casefold(), key[0], key[1] or ""))
                 context = self._context(section, stage, candidates)
+                related_section = link.related.key if link else None
+                contexts = {
+                    key: related_fingerprint(context, related_section, related_for.get(key))
+                    for key in ordered
+                }
                 pending: list[_UniqueKey] = []
                 for key in ordered:
                     known = (
-                        self.ledger.lookup(DecisionKey(section.key, stage, *key, context))
+                        self.ledger.lookup(DecisionKey(section.key, stage, *key, contexts[key]))
                         if self.ledger is not None
                         else None
                     )
@@ -261,6 +344,9 @@ class ResolutionEngine:
                     request = self._request(
                         section, stage, candidates, batch, unique, source_system
                     )
+                    carried = {key[0]: related_for[key] for key in batch if key in related_for}
+                    if carried:
+                        request = replace(request, related=carried, related_section=related_section)
                     decisions, calls = self._ask(request)
                     requests += calls
                     for key, decision in zip(batch, decisions):
@@ -270,7 +356,7 @@ class ResolutionEngine:
                             self._live += 1
                             if self.ledger is not None:
                                 self.ledger.record(
-                                    DecisionKey(section.key, stage, *key, context),
+                                    DecisionKey(section.key, stage, *key, contexts[key]),
                                     decision,
                                     model=self._model_label,
                                 )
@@ -282,7 +368,7 @@ class ResolutionEngine:
             for state in states
         )
         deferred = sum(any(part is None for part in state.accepted) for state in states)
-        return PassReport(number, resolved_cells, completed, deferred, requests)
+        return PassReport(number, resolved_cells, completed, deferred, requests, held)
 
     def _context(self, section: Section, stage: _Stage, candidates: tuple[str, ...]) -> str:
         target_index = 1 if stage == "child" else 0
@@ -341,7 +427,17 @@ class ResolutionEngine:
 
     @staticmethod
     def _subset(request: MappingBatchRequest, start: int, stop: int | None) -> MappingBatchRequest:
-        sources = request.sources[start:stop]
+        return ResolutionEngine._restricted(
+            request, request.sources[start:stop], request.source_values[start:stop]
+        )
+
+    @staticmethod
+    def _restricted(
+        request: MappingBatchRequest,
+        sources: tuple[str, ...],
+        source_values: tuple[tuple[str, ...], ...],
+    ) -> MappingBatchRequest:
+        """The same request for some of its sources, with their per-source context."""
         return replace(
             request,
             sources=sources,
@@ -350,7 +446,10 @@ class ResolutionEngine:
                 for source in sources
                 if source in request.dependencies
             },
-            source_values=request.source_values[start:stop],
+            source_values=source_values,
+            related={
+                source: request.related[source] for source in sources if source in request.related
+            },
         )
 
     @staticmethod
@@ -380,15 +479,10 @@ class ResolutionEngine:
         validated: dict[str, MappingDecision] = {}
         if answered:
             sources = tuple(request.sources[index] for index in answered)
-            subset = replace(
+            subset = self._restricted(
                 request,
-                sources=sources,
-                dependencies={
-                    source: request.dependencies[source]
-                    for source in sources
-                    if source in request.dependencies
-                },
-                source_values=tuple(
+                sources,
+                tuple(
                     request.source_values[index]
                     for index in answered
                     if index < len(request.source_values)
