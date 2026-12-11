@@ -170,13 +170,13 @@ def test_mapping_cli_resolves_the_ledger_location(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
 
     explicit = parse(["in.xlsx", "out.xlsx", "--ledger", "custom.jsonl"])
-    project = parse(["in.xlsx", "out.xlsx", "--project", "tumwater-wa"])
+    project = parse(["in.xlsx", "out.xlsx", "--project", "example-city"])
     sidecar = parse(["folder/in.xlsx", "out.xlsx"])
     disabled = parse(["in.xlsx", "out.xlsx", "--no-ledger"])
 
     assert mapping_cli.ledger_path(explicit, projects) == Path("custom.jsonl")
     assert mapping_cli.ledger_path(project, projects) == (
-        projects / "tumwater-wa" / "mapping_decisions.jsonl"
+        projects / "example-city" / "mapping_decisions.jsonl"
     )
     assert mapping_cli.ledger_path(sidecar, None) == Path("folder/in.xlsx.decisions.jsonl")
     assert mapping_cli.ledger_path(disabled, projects) is None

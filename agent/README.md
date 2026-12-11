@@ -114,7 +114,7 @@ and prompt. Change any of those and that row is asked again.
 After a consultant reviews an output workbook, feed it back:
 
 ```bash
-conversion-learn reviewed.xlsx --project tumwater-wa
+conversion-learn reviewed.xlsx --project example-city
 ```
 
 Every completely filled row whose values are valid for the workbook's pick
@@ -134,7 +134,7 @@ Map part of a workbook with `--sections`, which takes `Tab::Title` patterns
 (case-insensitive, wildcards allowed, comma-separated or repeated):
 
 ```bash
-conversion-map input.xlsx output.xlsx --llm --project tumwater-wa \
+conversion-map input.xlsx output.xlsx --llm --project example-city \
   --sections "Permits::Permit Type Class,Plans::Plan Type Class"
 ```
 
@@ -151,9 +151,9 @@ Start strict, review, then lower it; stored decisions are reused, so each
 later pass costs no model calls:
 
 ```bash
-conversion-map input.xlsx pass1.xlsx --llm --project tumwater-wa --min-confidence 0.9
-conversion-map input.xlsx pass2.xlsx --llm --project tumwater-wa --min-confidence 0.7
-conversion-map input.xlsx pass3.xlsx --llm --project tumwater-wa --min-confidence 0.5
+conversion-map input.xlsx pass1.xlsx --llm --project example-city --min-confidence 0.9
+conversion-map input.xlsx pass2.xlsx --llm --project example-city --min-confidence 0.7
+conversion-map input.xlsx pass3.xlsx --llm --project example-city --min-confidence 0.5
 ```
 
 ### What the notes column says
