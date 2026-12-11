@@ -72,6 +72,13 @@ class MappingDecision:
     match: str | None
     confidence: float
     rationale: str
+    # Why a row was left blank ("NO GOOD MATCH", "USER INPUT NEEDED"); the
+    # resolver derives one when the backend does not say.
+    flag: str | None = None
+
+
+class Unanswered(MappingDecision):
+    """A backend's way to say it has no answer for one item yet; never persisted."""
 
 
 class StructuredMappingBackend(Protocol):

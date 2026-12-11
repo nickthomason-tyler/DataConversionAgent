@@ -29,7 +29,7 @@ from .model import CrosswalkWorkbook, Proposal, Section, SourceRow
 
 LEDGER_VERSION = 1
 CONFIRMED_METHOD = "confirmed"
-CONFIRMED_NOTE = "mapped (100%): confirmed mapping from project ledger"
+CONFIRMED_NOTE = "confirmed: project ledger"
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,7 @@ class DecisionLedger:
                 "match": decision.match,
                 "confidence": decision.confidence,
                 "rationale": decision.rationale,
+                "flag": decision.flag,
                 "model": model,
                 "at": _now(),
             }
@@ -157,6 +158,7 @@ class DecisionLedger:
             None if match is None else str(match),
             float(record["confidence"]),
             str(record["rationale"]),
+            None if record.get("flag") is None else str(record["flag"]),
         )
 
     def _append(self, record: dict) -> None:

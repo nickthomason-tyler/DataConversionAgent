@@ -143,7 +143,7 @@ def test_failing_backend_still_writes_the_output_and_warns(tmp_path: Path) -> No
     assert any("3 model decision(s) were not evaluated" in item for item in report.warnings)
     alpha = cells(tmp_path / "o.xlsx")[3]
     assert alpha[:2] == ("Alpha", None)
-    assert alpha[2] == "unmapped (0%): not evaluated: Codex mapping process failed."
+    assert alpha[2] == "NOT EVALUATED — Codex mapping process failed."
 
 
 def test_learn_command_turns_a_reviewed_workbook_into_confirmed_mappings(

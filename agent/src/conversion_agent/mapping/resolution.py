@@ -12,6 +12,7 @@ from .backends import (
     MappingBatchRequest,
     MappingDecision,
     StructuredMappingBackend,
+    Unanswered,
     decisions_payload,
     prompt_fingerprint,
     validate_batch_result,
@@ -31,6 +32,10 @@ if TYPE_CHECKING:
     from .ledger import DecisionLedger
 
 MIN_CONFIDENCE = 0.50
+NO_GOOD_MATCH = "NO GOOD MATCH"  # nothing configured fits
+USER_INPUT_NEEDED = "USER INPUT NEEDED"  # a candidate exists but a person must choose
+NOT_EVALUATED = "NOT EVALUATED"  # the backend gave no usable answer; re-run to retry
+MAX_FLAG_LENGTH = 60
 MAX_RATIONALE_LENGTH = 180
 # One batch size for every backend, so which rows are judged together does not
 # depend on the provider that happens to be configured.
@@ -86,11 +91,11 @@ def _parent_candidates_for_child(section: Section, child: str) -> list[str]:
     return [parent for parent in parents if child in _child_candidates(section, parent)]
 
 
-def _format_confidence(confidence: float) -> str:
-    """Render useful precision without making a rejected score appear accepted."""
-    rendered = f"{confidence * 100:.3f}"
-    if confidence < MIN_CONFIDENCE and float(rendered) >= MIN_CONFIDENCE * 100:
-        rendered = "49.999"
+def _percent(value: float, floor: float | None = None) -> str:
+    """Render useful precision without making a below-floor score appear accepted."""
+    rendered = f"{value * 100:.3f}"
+    if floor is not None and value < floor and float(rendered) >= floor * 100:
+        rendered = f"{floor * 100 - 0.001:.3f}"
     return f"{rendered.rstrip('0').rstrip('.')}%"
 
 
@@ -112,9 +117,13 @@ class ResolutionEngine:
         max_passes: int = 5,
         token_map: Mapping[str, str] | None = None,
         ledger: DecisionLedger | None = None,
+        min_confidence: float = MIN_CONFIDENCE,
     ) -> None:
         if not 1 <= max_passes <= 5:
             raise ValueError("max_passes must be between 1 and 5")
+        if not 0 < min_confidence <= 1:
+            raise ValueError("min_confidence must be above 0 and at most 1")
+        self.min_confidence = min_confidence
         self.backend = backend
         self.max_passes = max_passes
         self.token_map = dict(token_map or {})
@@ -123,7 +132,9 @@ class ResolutionEngine:
         self._rejections = 0
         self._halted: str | None = None
         self._failed = 0
-        self.ledger = ledger
+        # A backend that is itself the durable record of its answers (an answers
+        # file) must not be shadowed by older copies of those answers.
+        self.ledger = None if getattr(backend, "is_decision_store", False) else ledger
         self._ledger_hits = 0
         self._live = 0
         self._prompt = ""
@@ -223,7 +234,10 @@ class ResolutionEngine:
                         state.attempted[part_index] = True
                         if stage == "child":
                             state.last_child_parent = key[1]
-                        if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
+                        if (
+                            decision.match is not None
+                            and decision.confidence >= self.min_confidence
+                        ):
                             state.accepted[part_index] = decision
                             accepted += 1
                     return accepted
@@ -341,8 +355,58 @@ class ResolutionEngine:
 
     @staticmethod
     def _unevaluated(request: MappingBatchRequest, reason: str) -> tuple[MappingDecision, ...]:
-        rationale = f"not evaluated: {' '.join(reason.split())}"
+        rationale = " ".join(reason.split())
         return tuple(_Unevaluated(source, None, 0.0, rationale) for source in request.sources)
+
+    def _accept(
+        self, result: tuple[MappingDecision, ...], request: MappingBatchRequest
+    ) -> tuple[MappingDecision, ...]:
+        """Validate a backend result, keeping reason codes and per-item deferrals."""
+        result = tuple(result)
+        if not any(isinstance(decision, Unanswered) for decision in result):
+            flags = {decision.source: decision.flag for decision in result}
+            return tuple(
+                self._flagged(decision, flags.get(decision.source))
+                for decision in _validated_decisions(result, request)
+            )
+        if tuple(decision.source for decision in result) != request.sources:
+            raise WorkbookError(
+                f"Invalid model proposal batch for {request.section_key}: deferred answers "
+                "must cover the pending rows in order"
+            )
+        answered = [
+            index for index, decision in enumerate(result) if not isinstance(decision, Unanswered)
+        ]
+        validated: dict[str, MappingDecision] = {}
+        if answered:
+            sources = tuple(request.sources[index] for index in answered)
+            subset = replace(
+                request,
+                sources=sources,
+                dependencies={
+                    source: request.dependencies[source]
+                    for source in sources
+                    if source in request.dependencies
+                },
+                source_values=tuple(
+                    request.source_values[index]
+                    for index in answered
+                    if index < len(request.source_values)
+                ),
+            )
+            kept = tuple(result[index] for index in answered)
+            for original, decision in zip(kept, _validated_decisions(kept, subset)):
+                validated[decision.source] = self._flagged(decision, original.flag)
+        return tuple(
+            validated.get(decision.source)
+            or _Unevaluated(decision.source, None, 0.0, " ".join(decision.rationale.split()))
+            for decision in result
+        )
+
+    @staticmethod
+    def _flagged(decision: MappingDecision, flag: str | None) -> MappingDecision:
+        cleaned = " ".join(flag.split())[:MAX_FLAG_LENGTH] if isinstance(flag, str) else ""
+        return replace(decision, flag=cleaned or None)
 
     def _ask(self, request: MappingBatchRequest) -> tuple[tuple[MappingDecision, ...], int]:
         """Answer one request, isolating failures to the rows that cause them.
@@ -356,7 +420,7 @@ class ResolutionEngine:
             reason = f"section exceeds the model candidate limit of {MAX_CANDIDATES}"
             return self._unevaluated(request, reason), 0
         try:
-            decisions = _validated_decisions(self.backend.map_batch(request), request)
+            decisions = self._accept(self.backend.map_batch(request), request)
         except BackendError as exc:
             self._backend_errors += 1
             if self._backend_errors >= MAX_CONSECUTIVE_BACKEND_ERRORS:
@@ -372,8 +436,9 @@ class ResolutionEngine:
             left, left_calls = self._ask(self._subset(request, 0, middle))
             right, right_calls = self._ask(self._subset(request, middle, None))
             return left + right, left_calls + right_calls + 1
-        self._backend_errors = 0
-        self._rejections = 0
+        if not all(isinstance(decision, _Unevaluated) for decision in decisions):
+            self._backend_errors = 0
+            self._rejections = 0
         return decisions, 1
 
     @staticmethod
@@ -445,8 +510,23 @@ class ResolutionEngine:
                 )
         return states
 
-    @staticmethod
-    def _finalize(states: list[_RowState]) -> None:
+    def _blank(self, decision: MappingDecision | None) -> tuple[str, str]:
+        """Name why a destination was left empty: a reason code and its explanation."""
+        if decision is None:
+            return NO_GOOD_MATCH, "no faithful candidate"
+        rationale = decision.rationale[:MAX_RATIONALE_LENGTH]
+        if isinstance(decision, _Unevaluated):
+            return NOT_EVALUATED, rationale
+        if decision.match is None:
+            return decision.flag or NO_GOOD_MATCH, rationale
+        return (
+            decision.flag or USER_INPUT_NEEDED,
+            f"best candidate {decision.match!r} at "
+            f"{_percent(decision.confidence, self.min_confidence)} is below the "
+            f"{_percent(self.min_confidence)} floor: {rationale}",
+        )
+
+    def _finalize(self, states: list[_RowState]) -> None:
         for state in states:
             destinations = tuple(
                 "" if state.preexisting[index] else (_accepted_value(part) or "")
@@ -460,58 +540,44 @@ class ResolutionEngine:
                 methods = [part.method for part in deterministic]
                 method = methods[0] if len(set(methods)) == 1 else "+".join(methods)
 
+            two_part = len(state.accepted) == 2
             if all(state.accepted):
-                accepted_confidences = [part.confidence for part in state.accepted if part]
-                confidence = min(accepted_confidences)
+                confidence = min(part.confidence for part in state.accepted if part)
                 if model_decisions:
                     explanation = min(model_decisions, key=lambda item: item.confidence)
                     rationale = explanation.rationale[:MAX_RATIONALE_LENGTH]
-                    note = f"mapped ({_format_confidence(confidence)}): {rationale}"
+                    note = f"proposed ({_percent(confidence)}): {rationale}"
                 else:
-                    note = f"mapped (100%): deterministic {method} match"
-            elif len(state.accepted) == 2 and state.accepted[0] is not None:
+                    note = f"auto ({method})"
+            elif two_part and state.accepted[0] is not None:
                 parent = state.accepted[0]
-                parent_confidence = parent.confidence
                 child_decision = state.decisions[1]
                 if child_decision is None:
                     child_confidence = state.decisions[0].confidence if state.decisions[0] else 1.0
                     parent_value = _accepted_value(parent)
                     if parent_value and not _child_candidates(state.section, parent_value):
+                        flag = NO_GOOD_MATCH
                         reason = f"no configured child candidates for parent {parent_value}"
                     else:
-                        reason = "requires parent destination first"
+                        flag, reason = USER_INPUT_NEEDED, "not asked before the pass limit"
                 else:
                     child_confidence = child_decision.confidence
-                    reason = child_decision.rationale[:MAX_RATIONALE_LENGTH]
-                confidence = min(parent_confidence, child_confidence)
+                    flag, reason = self._blank(child_decision)
+                confidence = min(parent.confidence, child_confidence)
+                suffix = ""
                 if state.preexisting[0]:
                     confidence = child_confidence
-                    note = f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
-                else:
-                    note = (
-                        f"parent mapped ({_format_confidence(parent_confidence)}); "
-                        f"child unmapped ({_format_confidence(child_confidence)}): {reason}"
-                    )
-            elif len(state.accepted) == 2 and state.accepted[1] is not None:
-                parent_decision = state.decisions[0]
-                confidence = parent_decision.confidence if parent_decision is not None else 0.0
-                rationale = (
-                    parent_decision.rationale[:MAX_RATIONALE_LENGTH]
-                    if parent_decision is not None
-                    else "no faithful candidate"
-                )
-                note = f"parent unmapped ({_format_confidence(confidence)}): {rationale}"
+                elif isinstance(parent, MappingDecision):
+                    suffix = f" (parent proposed {_percent(parent.confidence)})"
+                note = f"{flag} — child: {reason}{suffix}"
             else:
-                decision = next((item for item in state.decisions if item is not None), None)
-                confidence = decision.confidence if decision is not None else 0.0
-                rationale = (
-                    decision.rationale[:MAX_RATIONALE_LENGTH]
-                    if decision is not None
-                    else "no faithful candidate"
+                blocking = state.decisions[0] if two_part else None
+                decision = blocking or next(
+                    (item for item in state.decisions if item is not None), None
                 )
-                if len(state.accepted) == 2 and state.decisions[1] is None:
-                    rationale = f"requires parent destination first; {rationale}"
-                note = f"unmapped ({_format_confidence(confidence)}): {rationale}"
+                confidence = decision.confidence if decision is not None else 0.0
+                flag, reason = self._blank(decision)
+                note = f"{flag} — {'parent: ' if two_part else ''}{reason}"
             state.section.proposals[state.row.row_idx] = Proposal(
                 dest=destinations, method=method, confidence=confidence, note=note
             )

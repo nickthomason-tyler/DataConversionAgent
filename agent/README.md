@@ -144,6 +144,52 @@ row, and that row is written as `unmapped (0%): not evaluated: <reason>`.
 After three consecutive backend errors the mapper stops calling the model,
 still writes the workbook, and prints a warning; re-running resumes.
 
+### Passes at a falling confidence floor
+
+`--min-confidence` sets the floor below which a model proposal is left blank.
+Start strict, review, then lower it; stored decisions are reused, so each
+later pass costs no model calls:
+
+```bash
+conversion-map input.xlsx pass1.xlsx --llm --project tumwater-wa --min-confidence 0.9
+conversion-map input.xlsx pass2.xlsx --llm --project tumwater-wa --min-confidence 0.7
+conversion-map input.xlsx pass3.xlsx --llm --project tumwater-wa --min-confidence 0.5
+```
+
+### What the notes column says
+
+| Note | Meaning |
+|---|---|
+| `auto (exact)` | deterministic match; no model involved |
+| `confirmed: project ledger` | a mapping a consultant approved earlier |
+| `proposed (86%): reason` | model proposal at or above the floor |
+| `NO GOOD MATCH — reason` | nothing configured fits; usually a configuration gap |
+| `USER INPUT NEEDED — reason` | a candidate exists but a person must choose, for example the best candidate was below the floor |
+| `NOT EVALUATED — reason` | the backend gave no usable answer; re-run to retry |
+
+On two-column sections the note names the blocking part
+(`NO GOOD MATCH — child: …`, `USER INPUT NEEDED — parent: …`). Every blank
+row carries one of these codes, so the notes column can be filtered into a
+review list.
+
+### Answering from a file instead of a live model
+
+`--answers answers.jsonl` takes decisions from a file. This lets an agent
+session or a person act as the model while every answer still passes the
+pick-list and cascade checks. One JSON object per line:
+
+```json
+{"section": "Permits::Permit Fee Type", "stage": "parent", "source": "dsdsp | SIGN PERMIT | SIGN FEE", "match": "Sign", "confidence": 0.9, "rationale": "Sign permit fee schedule"}
+{"section": "Permits::Permit Fee Type", "stage": "child", "source": "dsdsp | SIGN PERMIT | SIGN FEE", "dependency": "Sign", "match": null, "confidence": 0.4, "flag": "USER INPUT NEEDED", "rationale": "two fees fit"}
+```
+
+`stage` is `single` for one-column sections, otherwise `parent` then `child`;
+a child answer names the parent it was written for in `dependency`. `source`
+is the row's source cells joined with ` | `. Rows the file does not cover are
+written to `answers.pending.jsonl` with their candidates, so the next round
+can be answered and the command re-run. The answers file is the durable
+record for those rows: a corrected answer takes effect on the next run.
+
 ## Project layout
 
 Keep each real project as a direct child of the approved projects root. Do not

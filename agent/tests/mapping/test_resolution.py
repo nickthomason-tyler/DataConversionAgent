@@ -4,7 +4,7 @@ from conversion_agent.core.errors import BackendError, WorkbookError
 from conversion_agent.mapping.backends import MappingBatchRequest, MappingDecision
 from conversion_agent.mapping.match import DeterministicPart, resolve_row_parts
 from conversion_agent.mapping.model import CrosswalkWorkbook, PassReport, Section, SourceRow
-from conversion_agent.mapping.resolution import ResolutionEngine, _format_confidence
+from conversion_agent.mapping.resolution import ResolutionEngine, _percent
 
 
 def single_section(*sources: str) -> Section:
@@ -125,9 +125,12 @@ def test_accepts_fifty_percent_and_explains_below_threshold() -> None:
     summary = ResolutionEngine(backend, max_passes=5).resolve(workbook(section), None)
 
     assert section.proposals[2].dest == ("Allowed",)
-    assert section.proposals[2].note == "mapped (50%): semantic match"
+    assert section.proposals[2].note == "proposed (50%): semantic match"
     assert section.proposals[3].dest == ("",)
-    assert section.proposals[3].note == "unmapped (49.999%): too ambiguous"
+    assert section.proposals[3].note == (
+        "USER INPUT NEEDED — best candidate 'Other' at 49.999% is below the 50% floor: "
+        "too ambiguous"
+    )
     assert summary.unresolved_rows == 1
 
 
@@ -142,16 +145,17 @@ def test_whitespace_only_candidates_never_become_destinations() -> None:
 
     assert backend.requests == []
     assert section.proposals[2].dest == ("",)
-    assert section.proposals[2].note == "unmapped (0%): no faithful candidate"
+    assert section.proposals[2].note == "NO GOOD MATCH — no faithful candidate"
     assert section.proposals[3].dest == ("",)
-    assert section.proposals[3].note == "unmapped (0%): no faithful candidate"
+    assert section.proposals[3].note == "NO GOOD MATCH — no faithful candidate"
     assert summary.unresolved_rows == 2
 
 
 def test_confidence_formatting_does_not_round_rejected_values_to_threshold() -> None:
-    assert _format_confidence(0.49999) == "49.999%"
-    assert _format_confidence(0.50) == "50%"
-    assert _format_confidence(0.80) == "80%"
+    assert _percent(0.49999, 0.5) == "49.999%"
+    assert _percent(0.499999, 0.5) == "49.999%"
+    assert _percent(0.50, 0.5) == "50%"
+    assert _percent(0.80) == "80%"
 
 
 def test_parent_resolves_on_pass_one_and_child_on_pass_two() -> None:
@@ -174,7 +178,7 @@ def test_parent_resolves_on_pass_one_and_child_on_pass_two() -> None:
     assert section.proposals[3].dest == ("Building", "Commercial")
     assert section.proposals[3].method == "llm"
     assert section.proposals[3].confidence == 0.7
-    assert section.proposals[3].note == "mapped (70%): commercial qualifier"
+    assert section.proposals[3].note == "proposed (70%): commercial qualifier"
 
 
 def test_accepted_parent_is_written_when_child_stays_low() -> None:
@@ -190,7 +194,8 @@ def test_accepted_parent_is_written_when_child_stays_low() -> None:
 
     assert section.proposals[3].dest == ("Building", "")
     assert section.proposals[3].note == (
-        "parent mapped (80%); child unmapped (40%): qualifier unclear"
+        "USER INPUT NEEDED — child: best candidate 'Commercial' at 40% is below the 50% floor: "
+        "qualifier unclear (parent proposed 80%)"
     )
 
 
@@ -237,7 +242,7 @@ def test_parent_only_result_explains_unattempted_child() -> None:
     assert summary.partially_mapped_rows == 1
     assert section.proposals[3].dest == ("Building", "")
     assert section.proposals[3].note == (
-        "parent mapped (80%); child unmapped (80%): requires parent destination first"
+        "USER INPUT NEEDED — child: not asked before the pass limit (parent proposed 80%)"
     )
 
 
@@ -253,7 +258,7 @@ def test_invalid_item_is_isolated_and_the_rest_of_the_batch_is_kept() -> None:
 
     assert section.proposals[2].dest == ("Allowed",)
     assert section.proposals[3].dest == ("",)
-    assert section.proposals[3].note.startswith("unmapped (0%): not evaluated: ")
+    assert section.proposals[3].note.startswith("NOT EVALUATED — ")
     assert [request.sources for request in backend.requests] == [("A", "B"), ("A",), ("B",)]
 
 
@@ -286,7 +291,7 @@ def test_seeds_deterministic_values_and_leaves_human_rows_untouched() -> None:
 
     assert section.proposals[2].dest == ("Allowed",)
     assert section.proposals[2].method == "exact"
-    assert section.proposals[2].note == "mapped (100%): deterministic exact match"
+    assert section.proposals[2].note == "auto (exact)"
     assert 3 not in section.proposals
     assert summary.fully_mapped_rows == 1
     assert summary.unresolved_rows == 0
@@ -341,7 +346,7 @@ def test_valid_preexisting_cascade_values_are_immutable_dependencies(
     assert backend.requests[0].candidates == expected_candidates
     assert backend.requests[0].dependencies == {"Legacy permit": expected_dependency}
     assert section.proposals[row.row_idx].dest == expected_proposal
-    assert section.proposals[row.row_idx].note == "mapped (80%): dependency-aware match"
+    assert section.proposals[row.row_idx].note == "proposed (80%): dependency-aware match"
     assert summary.fully_mapped_rows == 1
     assert [report.resolved_cells for report in summary.passes] == [1, 0]
 
@@ -409,7 +414,7 @@ def test_token_map_is_copied_and_seeds_deterministic_values_without_backend_requ
 
     assert section.proposals[2].dest == ("Building Permit",)
     assert section.proposals[2].method == "abbrev"
-    assert section.proposals[2].note == "mapped (100%): deterministic abbrev match"
+    assert section.proposals[2].note == "auto (abbrev)"
     assert backend.requests == []
 
 
@@ -419,7 +424,7 @@ def test_bounds_model_rationale_to_180_characters() -> None:
 
     ResolutionEngine(backend).resolve(workbook(section), None)
 
-    assert section.proposals[2].note == f"mapped (90%): {'x' * 180}"
+    assert section.proposals[2].note == f"proposed (90%): {'x' * 180}"
 
 
 def test_deterministic_parent_makes_child_eligible_on_first_model_pass() -> None:
@@ -480,8 +485,8 @@ def test_model_retains_parent_without_requesting_an_unconfigured_child_pool(
     assert [report.resolved_cells for report in summary.passes] == [1, 0]
     assert section.proposals[3].dest == ("Building", "")
     assert section.proposals[3].note == (
-        "parent mapped (80%); child unmapped (80%): "
-        "no configured child candidates for parent Building"
+        "NO GOOD MATCH — child: no configured child candidates for parent Building "
+        "(parent proposed 80%)"
     )
 
 
@@ -516,8 +521,8 @@ def test_resolver_notes_keep_reason_after_more_than_180_leading_spaces() -> None
 
     ResolutionEngine(backend).resolve(workbook(section), None)
 
-    assert section.proposals[2].note == "mapped (80%): actual reason"
-    assert section.proposals[3].note == "unmapped (20%): actual reason"
+    assert section.proposals[2].note == "proposed (80%): actual reason"
+    assert section.proposals[3].note == "NO GOOD MATCH — actual reason"
 
 
 def test_identical_sources_are_sent_once_and_share_one_decision() -> None:
@@ -541,7 +546,7 @@ def test_rejected_response_for_one_row_does_not_abort_the_run() -> None:
 
     assert [section.proposals[row].dest for row in (2, 4, 5)] == [("Allowed",)] * 3
     assert section.proposals[3].dest == ("",)
-    assert section.proposals[3].note.startswith("unmapped (0%): not evaluated: ")
+    assert section.proposals[3].note.startswith("NOT EVALUATED — ")
     assert summary.failed_decisions == 1
 
 
@@ -555,10 +560,7 @@ def test_repeated_backend_errors_halt_model_calls_but_still_finalize_rows() -> N
 
     assert len(backend.requests) == 3
     assert summary.halted == "Codex mapping process failed."
-    assert all(
-        section.proposals[2].note.startswith("unmapped (0%): not evaluated: ")
-        for section in sections
-    )
+    assert all(section.proposals[2].note.startswith("NOT EVALUATED — ") for section in sections)
 
 
 def test_batches_are_capped_and_ordered_independently_of_the_backend() -> None:
@@ -592,3 +594,47 @@ def test_request_carries_column_headers_for_the_stage_being_mapped() -> None:
     assert parent.source_headers == child.source_headers == ("Permit Type", "Permit Sub Type")
     assert parent.source_values == (("xq7", "Legacy permit"),)
     assert (parent.target_header, child.target_header) == ("Permit Type", "Work Class")
+
+
+def test_confidence_floor_can_be_raised_and_explains_what_fell_below_it() -> None:
+    section = single_section("A", "B")
+    backend = RuleBackend(
+        lambda source: MappingDecision(source, "Allowed", 0.95 if source == "A" else 0.72, "why")
+    )
+
+    ResolutionEngine(backend, min_confidence=0.8).resolve(workbook(section), None)
+
+    assert section.proposals[2].dest == ("Allowed",)
+    assert section.proposals[3].dest == ("",)
+    assert section.proposals[3].note == (
+        "USER INPUT NEEDED — best candidate 'Allowed' at 72% is below the 80% floor: why"
+    )
+
+
+@pytest.mark.parametrize("floor", [0.0, -0.1, 1.01])
+def test_rejects_a_confidence_floor_outside_zero_to_one(floor: float) -> None:
+    with pytest.raises(ValueError, match="min_confidence"):
+        ResolutionEngine(FakeBackend([]), min_confidence=floor)
+
+
+def test_backend_flag_names_why_a_row_was_left_blank() -> None:
+    section = single_section("A")
+    backend = RuleBackend(
+        lambda source: MappingDecision(
+            source, None, 0.6, "configured as Flat and Percent", "USER INPUT NEEDED"
+        )
+    )
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert section.proposals[2].note == "USER INPUT NEEDED — configured as Flat and Percent"
+
+
+def test_unmapped_parent_names_the_part_that_blocks_the_row() -> None:
+    section, _ = cascading_section("Legacy permit")
+    backend = FakeBackend([(MappingDecision("Legacy permit", None, 0.2, "nothing similar"),)])
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert section.proposals[3].dest == ("", "")
+    assert section.proposals[3].note == "NO GOOD MATCH — parent: nothing similar"

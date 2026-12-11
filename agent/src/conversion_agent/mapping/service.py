@@ -26,6 +26,7 @@ class MappingRequest:
     overwrite: bool = False
     max_passes: int = 5
     ledger_path: Path | None = None
+    min_confidence: float = 0.5  # model proposals below this floor are left blank
     sections: tuple[str, ...] = ()  # case-insensitive "Tab::Title" patterns; empty = all
 
 
@@ -182,6 +183,7 @@ class MappingService:
                 max_passes=request.max_passes,
                 token_map=request.token_map,
                 ledger=ledger,
+                min_confidence=request.min_confidence,
             ).resolve(selected, source_system)
         else:
             for section in selected.sections:
@@ -197,6 +199,7 @@ class MappingService:
                     "backend": type(backend).__name__ if backend is not None else None,
                     "model": getattr(backend, "model_id", None),
                     "prompt": prompt_fingerprint(source_system) if request.use_llm else None,
+                    "min_confidence": request.min_confidence if request.use_llm else None,
                     "input": {
                         "path": str(request.input_path),
                         "sha256": file_sha256(Path(request.input_path)),

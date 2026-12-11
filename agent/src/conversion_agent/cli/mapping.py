@@ -12,6 +12,7 @@ import yaml
 from conversion_agent.config import CLIENTS_DIR
 from conversion_agent.core.errors import SettingsError
 from conversion_agent.core.settings import AppSettings
+from conversion_agent.mapping.answers import AnswerFileBackendFactory
 from conversion_agent.mapping.backends import SettingsMappingBackendFactory
 from conversion_agent.mapping.service import MappingReport, MappingRequest, MappingService
 from conversion_agent.projects.filesystem import FilesystemProjectRepository
@@ -29,6 +30,16 @@ def _pass_limit(value: str) -> int:
     return parsed
 
 
+def _confidence_floor(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("min confidence must be a number") from exc
+    if not 0 < parsed <= 1:
+        raise argparse.ArgumentTypeError("min confidence must be above 0 and at most 1")
+    return parsed
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the mapping parser while retaining its established arguments."""
     parser = argparse.ArgumentParser(prog="conversion-map")
@@ -41,6 +52,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", choices=("anthropic", "bedrock", "codex"))
     parser.add_argument("--model")
     parser.add_argument("--max-passes", type=_pass_limit)
+    parser.add_argument(
+        "--min-confidence",
+        type=_confidence_floor,
+        default=0.5,
+        metavar="FLOOR",
+        help="leave model proposals below this confidence blank, with the best candidate "
+        "named in the note (default 0.5). Re-run with a lower floor to accept more; stored "
+        "decisions are reused, so lowering it costs no model calls",
+    )
+    parser.add_argument(
+        "--answers",
+        metavar="FILE",
+        help="take model decisions from a JSON Lines answers file instead of a live backend; "
+        "rows it does not cover are listed in <FILE stem>.pending.jsonl",
+    )
     parser.add_argument(
         "--ledger",
         help="decision ledger file (default: the project's mapping_decisions.jsonl, "
@@ -112,16 +138,20 @@ def _run(args: argparse.Namespace) -> int:
         else None
     )
     rules = _load_rules(args.rules)
-    service = MappingService(
-        repository=repository,
-        backend_factory=SettingsMappingBackendFactory(settings) if args.llm else None,
-    )
+    answers = getattr(args, "answers", None)
+    backend_factory: AnswerFileBackendFactory | SettingsMappingBackendFactory | None = None
+    if answers:
+        backend_factory = AnswerFileBackendFactory(Path(answers))
+    elif args.llm:
+        backend_factory = SettingsMappingBackendFactory(settings)
+    service = MappingService(repository=repository, backend_factory=backend_factory)
     report = service.run(
         MappingRequest(
             input_path=Path(args.input),
             output_path=Path(args.output),
             token_map=rules.get("token_map", {}),
-            use_llm=args.llm,
+            use_llm=backend_factory is not None,
+            min_confidence=getattr(args, "min_confidence", 0.5),
             project_id=args.project,
             max_passes=(
                 args.max_passes if args.max_passes is not None else settings.mapping_max_passes

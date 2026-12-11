@@ -44,7 +44,7 @@ def test_legacy_two_column_match_materializes_only_the_complete_pair() -> None:
     run(section)
 
     assert section.proposals[row.row_idx].dest == ("Building", "Commercial")
-    assert section.proposals[row.row_idx].note == "mapped (100%): deterministic exact match"
+    assert section.proposals[row.row_idx].note == "auto (exact)"
 
 
 def test_legacy_two_column_match_does_not_materialize_a_partial_pair() -> None:

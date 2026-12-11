@@ -226,7 +226,7 @@ def run(section: Section, max_level: int = 3, token_map: dict[str, str] | None =
             dest=tuple(part.value for part in resolved),
             method=method,
             confidence=1.0,
-            note=f"mapped (100%): deterministic {method} match",
+            note=f"auto ({method})",
         )
 
 

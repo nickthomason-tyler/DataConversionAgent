@@ -49,6 +49,7 @@ def workbook(*sections: Section) -> CrosswalkWorkbook:
 class CountingBackend:
     batch_size = 250
     model_id = "counting-model"
+    confidence = 0.9
 
     def __init__(self, match: str = "Allowed", *, poison: str | None = None) -> None:
         self.match = match
@@ -61,7 +62,7 @@ class CountingBackend:
             MappingDecision(
                 source,
                 "Not configured" if source == self.poison else self.match,
-                0.9,
+                self.confidence,
                 f"call {len(self.requests)} for {source}",
             )
             for source in request.sources
@@ -172,7 +173,7 @@ def test_confirmed_mapping_is_applied_without_a_model_call(tmp_path: Path) -> No
     assert backend.requests == []
     assert section.proposals[3].dest == ("Zoning", "Residential")
     assert section.proposals[3].method == "confirmed"
-    assert section.proposals[3].note == "mapped (100%): confirmed mapping from project ledger"
+    assert section.proposals[3].note == "confirmed: project ledger"
 
 
 @pytest.mark.parametrize(
@@ -211,3 +212,34 @@ def test_harvest_records_valid_filled_rows_and_reports_the_rest(tmp_path: Path) 
     assert (report.confirmed, report.invalid, report.blank) == (1, 1, 1)
     assert DecisionLedger(ledger.path).confirmed("Permits::Type", ("A",)) == ("Other",)
     assert DecisionLedger(ledger.path).confirmed("Permits::Type", ("B",)) is None
+
+
+def test_lowering_the_floor_on_a_later_run_accepts_stored_decisions_without_a_call(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "decisions.jsonl"
+    first = single_section("A")
+    backend = CountingBackend()
+    backend.confidence = 0.72
+    ResolutionEngine(backend, ledger=DecisionLedger(path), min_confidence=0.9).resolve(
+        workbook(first), None
+    )
+    assert first.proposals[2].dest == ("",)
+
+    second = single_section("A")
+    replay = CountingBackend(match="Other")
+    ResolutionEngine(replay, ledger=DecisionLedger(path), min_confidence=0.7).resolve(
+        workbook(second), None
+    )
+
+    assert replay.requests == []
+    assert second.proposals[2].dest == ("Allowed",)
+
+
+def test_ledger_keeps_the_reason_code_of_a_blank_decision(tmp_path: Path) -> None:
+    path = tmp_path / "decisions.jsonl"
+    decision = MappingDecision("A", None, 0.4, "two variants", "USER INPUT NEEDED")
+
+    DecisionLedger(path).record(KEY, decision, model="m1")
+
+    assert DecisionLedger(path).lookup(KEY) == decision

@@ -162,7 +162,7 @@ def test_service_forwards_token_map_to_llm_deterministic_seeding(monkeypatch, tm
 
     assert section.proposals[2].dest == ("Building Permit",)
     assert section.proposals[2].method == "abbrev"
-    assert section.proposals[2].note == "mapped (100%): deterministic abbrev match"
+    assert section.proposals[2].note == "auto (abbrev)"
     assert backend.requests == []
     assert report.deterministic == 1
     assert report.model_proposed == 0
