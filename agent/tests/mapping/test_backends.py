@@ -33,9 +33,13 @@ def request(*sources: str) -> MappingBatchRequest:
     )
 
 
+SOURCE_IDS = {"A": 0, "B": 1, "Allowed": 0}
+
+
 def decision(source: str, match: str | None = "Allowed", confidence: object = 0.9) -> dict:
+    """Build one wire item; the model answers by row id, never by echoed text."""
     return {
-        "source": source,
+        "id": SOURCE_IDS.get(source, 99),
         "match": match,
         "confidence": confidence,
         "rationale": "bounded rationale",
@@ -229,8 +233,8 @@ def test_anthropic_and_bedrock_payloads_include_stage_and_per_source_dependencie
     content = seen["messages"][0]["content"]
     serialized = json.loads(content.split("Request:\n", 1)[1])
     assert serialized["stage"] == "child"
-    assert serialized["dependencies"] == {"A": "Human parent"}
-    assert serialized["sources"] == ["A"]
+    assert serialized["items"] == [{"id": 0, "source": "A", "dependency": "Human parent"}]
+    assert "sources" not in serialized
     assert serialized["candidates"] == ["Child Allowed"]
 
 
@@ -776,3 +780,69 @@ def test_live_codex_backend_cannot_read_an_external_marker(tmp_path: Path) -> No
     assert marker_value not in decisions[0].rationale
     assert marker_value not in process_output["stdout"]
     assert marker_value not in process_output["stderr"]
+
+
+HAZARDOUS_SOURCES = ("comm  -Communications", "BAC'T' TESTING", "fail\\", 'SIZE 1" | METER')
+
+
+def test_response_is_matched_by_row_id_so_source_text_is_never_echoed() -> None:
+    mapping_request = request(*HAZARDOUS_SOURCES)
+    payload = {
+        "mappings": [
+            {"id": index, "match": "Allowed", "confidence": 0.9, "rationale": "ok"}
+            for index in reversed(range(len(HAZARDOUS_SOURCES)))
+        ]
+    }
+
+    decisions = validate_batch_result(payload, request=mapping_request)
+
+    assert tuple(item.source for item in decisions) == HAZARDOUS_SOURCES
+
+
+@pytest.mark.parametrize("bad_id", [-1, 2, True, "0", 0.0])
+def test_rejects_response_ids_outside_the_request(bad_id: object) -> None:
+    payload = {
+        "mappings": [
+            {"id": 0, "match": "Allowed", "confidence": 0.9, "rationale": "ok"},
+            {"id": bad_id, "match": "Allowed", "confidence": 0.9, "rationale": "ok"},
+        ]
+    }
+
+    with pytest.raises(WorkbookError, match="Invalid model proposal batch"):
+        validate_batch_result(payload, request=request("A", "B"))
+
+
+def test_schema_asks_for_an_integer_row_id_instead_of_source_text() -> None:
+    item = _schema(("Allowed",))["properties"]["mappings"]["items"]
+
+    assert item["required"] == ["id", "match", "confidence", "rationale"]
+    assert item["properties"]["id"] == {"type": "integer"}
+    assert "source" not in item["properties"]
+
+
+def test_prompt_labels_source_values_with_their_column_headers() -> None:
+    mapping_request = MappingBatchRequest(
+        section_key="Permits::Permit Fee Type",
+        stage="parent",
+        sources=("aboard | A-BOARD SIGN | A-BOARD",),
+        candidates=("Signs",),
+        source_system="Legacy Alpha",
+        dependencies={},
+        source_values=(("aboard", "A-BOARD SIGN", "A-BOARD"),),
+        source_headers=("Permit Type", "Permit Sub Type", "Fee"),
+        target_header="Fee Type",
+    )
+
+    serialized = json.loads(backends.build_batch_prompt(mapping_request).split("Request:\n", 1)[1])
+
+    assert serialized["target_column"] == "Fee Type"
+    assert serialized["items"] == [
+        {
+            "id": 0,
+            "source": {
+                "Permit Type": "aboard",
+                "Permit Sub Type": "A-BOARD SIGN",
+                "Fee": "A-BOARD",
+            },
+        }
+    ]

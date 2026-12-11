@@ -313,7 +313,7 @@ def test_model_run_accepts_the_legacy_positional_client() -> None:
                 parsed_output={
                     "mappings": [
                         {
-                            "source": "Source",
+                            "id": 0,
                             "match": "Allowed",
                             "confidence": 0.9,
                             "rationale": "exact test match",
@@ -386,9 +386,12 @@ def _llm_section(*sources: str, candidates: list[str] | None = None) -> Section:
     )
 
 
+_ROW_IDS = {"A": 0, "B": 1, "Source": 0}
+
+
 def _mapping(source: str, match: str | None = "Allowed", confidence: object = 0.9) -> dict:
     return {
-        "source": source,
+        "id": _ROW_IDS.get(source, 99),
         "match": match,
         "confidence": confidence,
         "rationale": "test rationale",
@@ -510,7 +513,7 @@ def test_model_run_filters_whitespace_source_components_and_skips_blank_sources(
 
     content = seen["messages"][0]["content"]
     serialized = json.loads(content.split("Request:\n", 1)[1])
-    assert serialized["sources"] == ["A"]
+    assert [item["source"] for item in serialized["items"]] == ["A"]
     assert section.proposals[2].dest == ("Allowed",)
     assert 3 not in section.proposals
 

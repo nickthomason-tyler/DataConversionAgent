@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, Protocol
@@ -58,6 +58,11 @@ class MappingBatchRequest:
     candidates: tuple[str, ...]
     source_system: str | None
     dependencies: Mapping[str, str]
+    # Optional context aligned to ``sources``.  ``sources`` stays the row
+    # identity (and the ledger key); these only shape what the model reads.
+    source_values: tuple[tuple[str, ...], ...] = field(default=())
+    source_headers: tuple[str, ...] = field(default=())
+    target_header: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,9 +94,9 @@ def _schema(candidates: tuple[str, ...]) -> dict[str, object]:
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["source", "match", "confidence", "rationale"],
+                    "required": ["id", "match", "confidence", "rationale"],
                     "properties": {
-                        "source": {"type": "string"},
+                        "id": {"type": "integer"},
                         "match": {
                             "anyOf": [
                                 {"type": "string", "enum": list(candidates)},
@@ -185,9 +190,8 @@ def validate_batch_result(
             f"{len(request.sources)} mappings"
         )
 
-    decisions: list[MappingDecision] = []
-    sources: list[str] = []
-    required = {"source", "match", "confidence", "rationale"}
+    by_id: dict[int, MappingDecision] = {}
+    required = {"id", "match", "confidence", "rationale"}
     for index, item in enumerate(mappings):
         mapping = _as_mapping(item)
         if mapping is None or set(mapping) != required:
@@ -195,13 +199,19 @@ def validate_batch_result(
                 f"Invalid model proposal batch for {request.section_key}: mapping {index} has "
                 "invalid fields"
             )
-        source = mapping["source"]
+        row_id = mapping["id"]
         match = mapping["match"]
         confidence = mapping["confidence"]
         rationale = mapping["rationale"]
-        if not isinstance(source, str):
+        if (
+            isinstance(row_id, bool)
+            or not isinstance(row_id, int)
+            or not 0 <= row_id < len(request.sources)
+            or row_id in by_id
+        ):
             raise WorkbookError(
-                f"Invalid model proposal batch for {request.section_key}: source must be text"
+                f"Invalid model proposal batch for {request.section_key}: response ids must be "
+                "the exact unique pending row ids"
             )
         if match is not None and (not isinstance(match, str) or match not in request.candidates):
             raise WorkbookError(
@@ -223,15 +233,29 @@ def validate_batch_result(
                 "nonblank text"
             )
         rationale = rationale.strip()
-        sources.append(source)
-        decisions.append(MappingDecision(source, match, float(confidence), rationale))
-
-    if len(set(sources)) != len(sources) or set(sources) != set(request.sources):
-        raise WorkbookError(
-            f"Invalid model proposal batch for {request.section_key}: response sources must be "
-            "the exact unique pending sources"
+        by_id[row_id] = MappingDecision(
+            request.sources[row_id], match, float(confidence), rationale
         )
-    return tuple(decisions)
+
+    return tuple(by_id[row_id] for row_id in range(len(request.sources)))
+
+
+def decisions_payload(
+    decisions: tuple[MappingDecision, ...], request: MappingBatchRequest
+) -> dict[str, object]:
+    """Express typed decisions in the wire shape so one validator covers every backend."""
+    ids = {source: index for index, source in enumerate(request.sources)}
+    return {
+        "mappings": [
+            {
+                "id": ids.get(decision.source, -1),
+                "match": decision.match,
+                "confidence": decision.confidence,
+                "rationale": decision.rationale,
+            }
+            for decision in decisions
+        ]
+    }
 
 
 class AnthropicMappingBackend:
@@ -274,22 +298,39 @@ class AnthropicMappingBackend:
         return validate_batch_result(response.parsed_output, request=request)
 
 
+def _wire_items(request: MappingBatchRequest) -> list[dict[str, object]]:
+    labelled = len(request.source_values) == len(request.sources) and bool(request.source_headers)
+    items: list[dict[str, object]] = []
+    for index, source in enumerate(request.sources):
+        item: dict[str, object] = {"id": index, "source": source}
+        if labelled:
+            values = request.source_values[index]
+            item["source"] = {
+                header: value
+                for header, value in zip(request.source_headers, values)
+                if value.strip()
+            }
+        dependency = request.dependencies.get(source)
+        if dependency is not None:
+            item["dependency"] = dependency
+        items.append(item)
+    return items
+
+
 def build_batch_prompt(request: MappingBatchRequest) -> str:
     """Serialize one bounded mapping request for a structured CLI invocation."""
+    document: dict[str, object] = {
+        "section": request.section_key,
+        "stage": request.stage,
+        "source_system": request.source_system,
+    }
+    if request.target_header:
+        document["target_column"] = request.target_header
+    document["items"] = _wire_items(request)
+    document["candidates"] = request.candidates
     return (
-        "Map every source value to one candidate or null. Return only JSON matching the supplied "
-        "schema.\nRequest:\n"
-        + json.dumps(
-            {
-                "section": request.section_key,
-                "stage": request.stage,
-                "source_system": request.source_system,
-                "sources": request.sources,
-                "candidates": request.candidates,
-                "dependencies": request.dependencies,
-            },
-            ensure_ascii=False,
-        )
+        "Map every item to one candidate or null. Answer each item by its id. Return only JSON "
+        "matching the supplied schema.\nRequest:\n" + json.dumps(document, ensure_ascii=False)
     )
 
 

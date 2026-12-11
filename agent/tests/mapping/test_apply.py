@@ -126,11 +126,7 @@ def test_null_proposal_flag_replaces_the_default_note_prefix() -> None:
 def test_null_proposal_without_flag_keeps_the_default_note_prefix() -> None:
     model = _model()
     proposals = validate_proposal_document(
-        {
-            "proposals": [
-                {"tab": "Permits", "section": "Type", "source": ["Known"], "dest": None}
-            ]
-        }
+        {"proposals": [{"tab": "Permits", "section": "Type", "source": ["Known"], "dest": None}]}
     )
 
     apply_typed(model, proposals)

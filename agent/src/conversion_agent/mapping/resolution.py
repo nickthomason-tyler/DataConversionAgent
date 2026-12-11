@@ -10,6 +10,7 @@ from .backends import (
     MappingBatchRequest,
     MappingDecision,
     StructuredMappingBackend,
+    decisions_payload,
     validate_batch_result,
 )
 from .match import DeterministicPart, _child_candidates, _nonblank_candidates, resolve_row_parts
@@ -81,18 +82,7 @@ def _source(row: SourceRow) -> str:
 def _validated_decisions(
     result: tuple[MappingDecision, ...], request: MappingBatchRequest
 ) -> tuple[MappingDecision, ...]:
-    payload = {
-        "mappings": [
-            {
-                "source": decision.source,
-                "match": decision.match,
-                "confidence": decision.confidence,
-                "rationale": decision.rationale,
-            }
-            for decision in result
-        ]
-    }
-    return validate_batch_result(payload, request=request)
+    return validate_batch_result(decisions_payload(result, request), request=request)
 
 
 class ResolutionEngine:
