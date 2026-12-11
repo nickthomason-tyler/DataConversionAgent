@@ -213,8 +213,8 @@ def run(section: Section, max_level: int = 3, token_map: dict[str, str] | None =
     if not section.dest_lists:
         return
     for row in section.rows:
-        if row.has_occupied_destination():
-            continue  # already mapped by a human — never overwrite
+        if row.has_occupied_destination() or row.row_idx in section.proposals:
+            continue  # already mapped by a human or settled by a stronger lane
         parts = resolve_row_parts(section, row, token_map, max_level=max_level)
         if not parts or any(part is None for part in parts):
             continue

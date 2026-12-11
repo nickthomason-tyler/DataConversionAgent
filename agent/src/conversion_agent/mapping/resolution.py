@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ..core.errors import BackendError, WorkbookError
 from .backends import (
@@ -13,8 +13,10 @@ from .backends import (
     MappingDecision,
     StructuredMappingBackend,
     decisions_payload,
+    prompt_fingerprint,
     validate_batch_result,
 )
+from .ledger import DecisionKey, context_fingerprint
 from .match import DeterministicPart, _child_candidates, _nonblank_candidates, resolve_row_parts
 from .model import (
     CrosswalkWorkbook,
@@ -24,6 +26,9 @@ from .model import (
     Section,
     SourceRow,
 )
+
+if TYPE_CHECKING:
+    from .ledger import DecisionLedger
 
 MIN_CONFIDENCE = 0.50
 MAX_RATIONALE_LENGTH = 180
@@ -106,6 +111,7 @@ class ResolutionEngine:
         *,
         max_passes: int = 5,
         token_map: Mapping[str, str] | None = None,
+        ledger: DecisionLedger | None = None,
     ) -> None:
         if not 1 <= max_passes <= 5:
             raise ValueError("max_passes must be between 1 and 5")
@@ -117,10 +123,16 @@ class ResolutionEngine:
         self._rejections = 0
         self._halted: str | None = None
         self._failed = 0
+        self.ledger = ledger
+        self._ledger_hits = 0
+        self._live = 0
+        self._prompt = ""
+        self._model_label = str(getattr(backend, "model_id", None) or type(backend).__name__)
 
     def resolve(self, model: CrosswalkWorkbook, source_system: str | None) -> ResolutionSummary:
         states = self._seed_states(model, self.token_map)
         reports: list[PassReport] = []
+        self._prompt = prompt_fingerprint(source_system)
 
         for number in range(1, self.max_passes + 1):
             report = self._run_pass(states, model, source_system, number)
@@ -144,6 +156,8 @@ class ResolutionEngine:
             len(reports) < self.max_passes,
             failed_decisions=self._failed,
             halted=self._halted,
+            ledger_hits=self._ledger_hits,
+            live_decisions=self._live,
         )
 
     def _run_pass(
@@ -201,8 +215,35 @@ class ResolutionEngine:
                     pend("child", candidates, state, 1, parent)
 
             for (stage, candidates, _), unique in groups.items():
+
+                def settle(key: _UniqueKey, decision: MappingDecision) -> int:
+                    accepted = 0
+                    for state, part_index in unique[key]:
+                        state.decisions[part_index] = decision
+                        state.attempted[part_index] = True
+                        if stage == "child":
+                            state.last_child_parent = key[1]
+                        if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
+                            state.accepted[part_index] = decision
+                            accepted += 1
+                    return accepted
+
                 ordered = sorted(unique, key=lambda key: (key[0].casefold(), key[0], key[1] or ""))
-                for batch in self._batches(ordered):
+                context = self._context(section, stage, candidates)
+                pending: list[_UniqueKey] = []
+                for key in ordered:
+                    known = (
+                        self.ledger.lookup(DecisionKey(section.key, stage, *key, context))
+                        if self.ledger is not None
+                        else None
+                    )
+                    if known is None:
+                        pending.append(key)
+                    else:
+                        self._ledger_hits += 1
+                        resolved_cells += settle(key, known)
+
+                for batch in self._batches(pending):
                     request = self._request(
                         section, stage, candidates, batch, unique, source_system
                     )
@@ -211,14 +252,15 @@ class ResolutionEngine:
                     for key, decision in zip(batch, decisions):
                         if isinstance(decision, _Unevaluated):
                             self._failed += 1
-                        for state, part_index in unique[key]:
-                            state.decisions[part_index] = decision
-                            state.attempted[part_index] = True
-                            if stage == "child":
-                                state.last_child_parent = key[1]
-                            if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
-                                state.accepted[part_index] = decision
-                                resolved_cells += 1
+                        else:
+                            self._live += 1
+                            if self.ledger is not None:
+                                self.ledger.record(
+                                    DecisionKey(section.key, stage, *key, context),
+                                    decision,
+                                    model=self._model_label,
+                                )
+                        resolved_cells += settle(key, decision)
 
         completed = sum(
             not all(part is not None for part in snapshot[id(state)])
@@ -227,6 +269,15 @@ class ResolutionEngine:
         )
         deferred = sum(any(part is None for part in state.accepted) for state in states)
         return PassReport(number, resolved_cells, completed, deferred, requests)
+
+    def _context(self, section: Section, stage: _Stage, candidates: tuple[str, ...]) -> str:
+        target_index = 1 if stage == "child" else 0
+        return context_fingerprint(
+            self._prompt,
+            candidates,
+            section.src_headers,
+            section.dst_headers[target_index] if target_index < len(section.dst_headers) else None,
+        )
 
     def _batches(self, ordered: list[_UniqueKey]) -> list[list[_UniqueKey]]:
         """Split into bounded batches whose source texts are unique within a batch."""
@@ -340,7 +391,7 @@ class ResolutionEngine:
                 preexisting = tuple(
                     row.destination_is_occupied(index) for index in range(destination_count)
                 )
-                if all(preexisting):
+                if all(preexisting) or row.row_idx in section.proposals:
                     continue
                 accepted: list[DeterministicPart | MappingDecision | _ExistingPart | None] = [
                     None

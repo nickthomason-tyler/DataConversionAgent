@@ -107,6 +107,8 @@ class ResolutionSummary:
     stopped_early: bool
     failed_decisions: int = 0
     halted: str | None = None
+    ledger_hits: int = 0
+    live_decisions: int = 0
 
 
 @dataclass(frozen=True)

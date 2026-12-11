@@ -35,6 +35,7 @@ def test_built_wheel_contains_runtime_resources(built_wheel: Path) -> None:
         "conversion-agent": "conversion_agent.cli.guidance:main",
         "conversion-map": "conversion_agent.cli.mapping:main",
         "conversion-apply": "conversion_agent.cli.apply:main",
+        "conversion-learn": "conversion_agent.cli.learn:main",
     }
 
 
@@ -96,6 +97,7 @@ print(conversion_agent.__file__)
         ("conversion-agent", "usage: conversion-agent"),
         ("conversion-map", "usage: conversion-map"),
         ("conversion-apply", "usage: conversion-apply"),
+        ("conversion-learn", "usage: conversion-learn"),
     ):
         executable = scripts / (f"{command}.exe" if os.name == "nt" else command)
         help_result = subprocess.run(

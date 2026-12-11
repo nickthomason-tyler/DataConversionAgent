@@ -41,8 +41,49 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--backend", choices=("anthropic", "bedrock", "codex"))
     parser.add_argument("--model")
     parser.add_argument("--max-passes", type=_pass_limit)
+    parser.add_argument(
+        "--ledger",
+        help="decision ledger file (default: the project's mapping_decisions.jsonl, "
+        "or <input>.decisions.jsonl beside the input workbook)",
+    )
+    parser.add_argument(
+        "--no-ledger", action="store_true", help="neither reuse nor record model decisions"
+    )
+    parser.add_argument(
+        "--sections",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help='map only sections matching "Tab::Title" patterns (wildcards allowed, '
+        "comma-separated or repeated)",
+    )
     parser.add_argument("--debug", action="store_true")
     return parser
+
+
+LEDGER_FILENAME = "mapping_decisions.jsonl"
+
+
+def ledger_path(args: argparse.Namespace, projects_root: Path | None) -> Path | None:
+    """Choose where decisions persist: explicit path, then project folder, then input sidecar."""
+    if getattr(args, "no_ledger", False):
+        return None
+    explicit = getattr(args, "ledger", None)
+    if explicit:
+        return Path(explicit)
+    if args.project and projects_root is not None:
+        return projects_root / args.project / LEDGER_FILENAME
+    source = Path(args.input)
+    return source.with_name(source.name + ".decisions.jsonl")
+
+
+def section_filters(args: argparse.Namespace) -> tuple[str, ...]:
+    return tuple(
+        pattern.strip()
+        for value in getattr(args, "sections", ())
+        for pattern in value.split(",")
+        if pattern.strip()
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -85,9 +126,13 @@ def _run(args: argparse.Namespace) -> int:
             max_passes=(
                 args.max_passes if args.max_passes is not None else settings.mapping_max_passes
             ),
+            ledger_path=(ledger := ledger_path(args, settings.projects_root)),
+            sections=section_filters(args),
         )
     )
     print(format_mapping_report(report))
+    if ledger is not None:
+        print(f"  ledger: {ledger}")
     return 0
 
 
@@ -119,6 +164,7 @@ def format_mapping_report(report: MappingReport) -> str:
         "Mapping complete:",
         f"  rows: {report.rows}",
         f"  pre-mapped: {report.premapped}",
+        f"  confirmed: {report.confirmed}",
         f"  deterministic: {report.deterministic}",
         f"  model-proposed: {report.model_proposed}",
         f"  remaining: {report.remaining}",
@@ -137,6 +183,9 @@ def format_mapping_report(report: MappingReport) -> str:
             f"  partially mapped: {report.partially_mapped}",
             f"  unresolved: {report.unresolved}",
             f"  stopped early: {'yes' if report.stopped_early else 'no'}",
+            f"  ledger reused: {report.ledger_hits}",
+            f"  new model decisions: {report.live_decisions}",
+            f"  not evaluated: {report.failed_decisions}",
         )
     )
     lines.extend(f"  warning: {warning}" for warning in report.warnings)

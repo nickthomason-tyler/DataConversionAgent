@@ -96,6 +96,54 @@ project and host environment variables are not inherited. Desktop ChatGPT
 authentication remains owned by Codex and is neither read nor copied by the
 mapping application.
 
+## Reproducible runs
+
+A model call is not repeatable, so the mapper remembers its decisions. Every
+`--llm` run reads and appends to a **decision ledger**
+(`mapping_decisions.jsonl` in the project folder with `--project`, otherwise
+`<input>.decisions.jsonl` beside the input workbook; `--ledger PATH` overrides,
+`--no-ledger` disables). A row the ledger already answers is not sent to the
+model again, so a second run over the same workbook produces the same output
+and costs nothing. The ledger is appended after every batch, which makes an
+interrupted run resumable: re-run the same command and it continues.
+
+A ledger entry is reused only for the exact question it answered: the same
+section, stage, source row, parent dependency, candidate list, column headers
+and prompt. Change any of those and that row is asked again.
+
+After a consultant reviews an output workbook, feed it back:
+
+```bash
+conversion-learn reviewed.xlsx --project tumwater-wa
+```
+
+Every completely filled row whose values are valid for the workbook's pick
+lists becomes a **confirmed** mapping. Confirmed mappings outrank the
+deterministic and model lanes on every later run. Run this only on a workbook
+that has actually been reviewed: unreviewed model proposals left in it are
+confirmed too.
+
+Resolution order: existing cell, confirmed mapping, deterministic match,
+ledger decision, live model call.
+
+Each run also writes `<output>.manifest.json`: engine version and commit,
+backend and model, input checksum, ledger reuse versus new model decisions,
+and per-section counts. Keep it with the workbook you deliver.
+
+Map part of a workbook with `--sections`, which takes `Tab::Title` patterns
+(case-insensitive, wildcards allowed, comma-separated or repeated):
+
+```bash
+conversion-map input.xlsx output.xlsx --llm --project tumwater-wa \
+  --sections "Permits::Permit Type Class,Plans::Plan Type Class"
+```
+
+A model failure no longer aborts the run. Identical source rows are sent once,
+the model answers by row id, a rejected batch is halved down to the offending
+row, and that row is written as `unmapped (0%): not evaluated: <reason>`.
+After three consecutive backend errors the mapper stops calling the model,
+still writes the workbook, and prints a warning; re-running resumes.
+
 ## Project layout
 
 Keep each real project as a direct child of the approved projects root. Do not

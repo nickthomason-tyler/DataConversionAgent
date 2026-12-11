@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -317,6 +318,20 @@ def _wire_items(request: MappingBatchRequest) -> list[dict[str, object]]:
     return items
 
 
+_BATCH_INSTRUCTION = (
+    "Map every item to one candidate or null. Answer each item by its id. Return only JSON "
+    "matching the supplied schema."
+)
+
+
+def prompt_fingerprint(source_system: str | None) -> str:
+    """Identify the instructions a decision was made under; a changed prompt is a new question."""
+    from .llm import build_system_prompt
+
+    text = build_system_prompt(source_system) + "\x00" + _BATCH_INSTRUCTION
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
 def build_batch_prompt(request: MappingBatchRequest) -> str:
     """Serialize one bounded mapping request for a structured CLI invocation."""
     document: dict[str, object] = {
@@ -328,10 +343,7 @@ def build_batch_prompt(request: MappingBatchRequest) -> str:
         document["target_column"] = request.target_header
     document["items"] = _wire_items(request)
     document["candidates"] = request.candidates
-    return (
-        "Map every item to one candidate or null. Answer each item by its id. Return only JSON "
-        "matching the supplied schema.\nRequest:\n" + json.dumps(document, ensure_ascii=False)
-    )
+    return f"{_BATCH_INSTRUCTION}\nRequest:\n" + json.dumps(document, ensure_ascii=False)
 
 
 def _executable_failure(path: Path | None, reason: BaseException | None = None) -> BackendError:
