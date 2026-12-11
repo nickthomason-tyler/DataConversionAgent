@@ -267,3 +267,13 @@ def test_no_is_inline_string_is_occupied_end_to_end_but_style_only_cell_is_blank
         "write_conflict": (True, False),
         "style_only_write": "Style Allowed",
     }
+
+
+def test_parser_captures_source_and_destination_column_headers(tmp_path: Path) -> None:
+    path = tmp_path / "headers.xlsx"
+    _mapping_workbook(path)
+
+    section = workbook.load(str(path)).sections[0]
+
+    assert section.src_headers == ["Legacy"]
+    assert section.dst_headers == ["Parent", "Child"]

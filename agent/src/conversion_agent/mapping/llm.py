@@ -23,13 +23,35 @@ MIN_CONFIDENCE = 0.5  # below this we leave the row for a human
 def build_system_prompt(source_system: str | None) -> str:
     """Build project-aware, source-neutral instructions for the model lane."""
     source = source_system.strip() if source_system and source_system.strip() else "a legacy system"
-    return f"""You map legacy lookup values from {source} to configured EPL values.
+    return f"""You map legacy lookup values from {source} to configured EPL (EnerGov / Enterprise
+Permitting & Licensing) values during a data conversion. A consultant reviews every answer.
+
+Each request is a JSON object:
+- section: the lookup being mapped, as module::lookup.
+- stage: "single" maps to the lookup's only destination column. "parent" maps to the first of
+  two destination columns. "child" maps to the second column, within the parent already chosen.
+- target_column: the header of the destination column you are choosing a value for.
+- items: the rows to map. Each has an id and a source. A source is text, or an object of
+  source column header -> legacy value; read all of its columns together. Legacy codes are
+  often abbreviations or sort-order prefixes, and the description columns carry the meaning.
+- dependency (on an item, when present): in stage "child" it is the parent destination value
+  already chosen for that row, so pick the child that fits both the source and that parent. In
+  stage "parent" it is a child value already fixed for that row, so pick a compatible parent.
+- candidates: the complete list of allowed values for target_column.
 
 Rules:
-- Choose destination values ONLY from the provided candidate list.
-- Expand abbreviations and reason about the source meaning without assuming a specific vendor.
-- If no candidate is a faithful semantic match, use no_good_match.
-- Report calibrated confidence: 0.9+ only when the meaning is unambiguous.
+- Return exactly one mapping per item, identified by its id.
+- match must be copied exactly from candidates, or be null. Never invent or alter a value.
+- Use null when no candidate is a faithful semantic match. A wrong mapping costs more than null.
+- Judge each item on its own meaning: the same source must receive the same answer whatever
+  other items share the request.
+- A source value of DEFAULT is the fallback for legacy records with no specific value. Choose a
+  candidate for it only when one is clearly a generic catch-all (for example Other, General,
+  Unknown); otherwise use null so a consultant chooses the default.
+- confidence is the probability that a consultant would choose your match: 0.9 or more only
+  when the meaning is unambiguous, about 0.5 for a plausible best guess. For null, report the
+  confidence of the best candidate you rejected.
+- rationale: one short sentence naming the evidence, such as the words that matched.
 """
 
 

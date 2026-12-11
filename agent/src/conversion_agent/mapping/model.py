@@ -60,6 +60,8 @@ class Section:
         default_factory=dict
     )  # dest col1 value -> valid col2 values
     proposals: dict[int, Proposal] = field(default_factory=dict)  # row_idx -> proposal
+    src_headers: list[str] = field(default_factory=list)  # header text per source column
+    dst_headers: list[str] = field(default_factory=list)  # header text per dest column
 
     @property
     def key(self) -> str:
@@ -103,6 +105,8 @@ class ResolutionSummary:
     partially_mapped_rows: int
     unresolved_rows: int
     stopped_early: bool
+    failed_decisions: int = 0
+    halted: str | None = None
 
 
 @dataclass(frozen=True)

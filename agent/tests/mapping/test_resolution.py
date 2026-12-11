@@ -1,6 +1,6 @@
 import pytest
 
-from conversion_agent.core.errors import WorkbookError
+from conversion_agent.core.errors import BackendError, WorkbookError
 from conversion_agent.mapping.backends import MappingBatchRequest, MappingDecision
 from conversion_agent.mapping.match import DeterministicPart, resolve_row_parts
 from conversion_agent.mapping.model import CrosswalkWorkbook, PassReport, Section, SourceRow
@@ -34,6 +34,29 @@ class FakeBackend:
     def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
         self.requests.append(request)
         return next(self.responses)
+
+
+class RuleBackend:
+    """Answer each source with a rule; optionally fail any batch containing a poison source."""
+
+    batch_size = 250
+    model_id = "rule-model"
+
+    def __init__(self, rule, *, poison: str | None = None, error: Exception | None = None) -> None:
+        self.rule = rule
+        self.poison = poison
+        self.error = error
+        self.requests: list[MappingBatchRequest] = []
+
+    def map_batch(self, request: MappingBatchRequest) -> tuple[MappingDecision, ...]:
+        self.requests.append(request)
+        if self.error is not None and (self.poison is None or self.poison in request.sources):
+            raise self.error
+        return tuple(self.rule(source) for source in request.sources)
+
+
+def allowed(source: str) -> MappingDecision:
+    return MappingDecision(source, "Allowed", 0.9, f"reason for {source}")
 
 
 def cascading_section(source: str = "Legacy permit") -> tuple[Section, SourceRow]:
@@ -218,25 +241,20 @@ def test_parent_only_result_explains_unattempted_child() -> None:
     )
 
 
-def test_invalid_batch_is_rejected_before_any_state_mutation() -> None:
-    model = workbook(single_section("A", "B"))
-    backend = FakeBackend(
-        [
-            (
-                MappingDecision("A", "Allowed", 0.8, "valid first item"),
-                MappingDecision("B", "Not configured", 0.8, "invalid second item"),
-            )
-        ]
+def test_invalid_item_is_isolated_and_the_rest_of_the_batch_is_kept() -> None:
+    section = single_section("A", "B")
+    backend = RuleBackend(
+        lambda source: MappingDecision(
+            source, "Allowed" if source == "A" else "Not configured", 0.8, "reason"
+        )
     )
-    engine = ResolutionEngine(backend)
-    states = engine._seed_states(model)
 
-    with pytest.raises(WorkbookError, match="not in the bounded candidate list"):
-        engine._run_pass(states, model, None, 1)
+    ResolutionEngine(backend).resolve(workbook(section), None)
 
-    assert all(state.accepted == [None] for state in states)
-    assert all(state.decisions == [None] for state in states)
-    assert all(state.attempted == [False] for state in states)
+    assert section.proposals[2].dest == ("Allowed",)
+    assert section.proposals[3].dest == ("",)
+    assert section.proposals[3].note.startswith("unmapped (0%): not evaluated: ")
+    assert [request.sources for request in backend.requests] == [("A", "B"), ("A",), ("B",)]
 
 
 def test_groups_by_context_splits_batches_and_does_not_resend_unchanged_rows() -> None:
@@ -478,10 +496,10 @@ def test_resolver_never_finalizes_a_note_without_a_reason(
     section = single_section("A")
     backend = FakeBackend([(MappingDecision("A", match, confidence, "   "),)])
 
-    with pytest.raises(WorkbookError, match="rationale must be nonblank text"):
-        ResolutionEngine(backend).resolve(workbook(section), None)
+    ResolutionEngine(backend).resolve(workbook(section), None)
 
-    assert section.proposals == {}
+    assert section.proposals[2].dest == ("",)
+    assert "rationale must be nonblank text" in section.proposals[2].note
 
 
 def test_resolver_notes_keep_reason_after_more_than_180_leading_spaces() -> None:
@@ -500,3 +518,77 @@ def test_resolver_notes_keep_reason_after_more_than_180_leading_spaces() -> None
 
     assert section.proposals[2].note == "mapped (80%): actual reason"
     assert section.proposals[3].note == "unmapped (20%): actual reason"
+
+
+def test_identical_sources_are_sent_once_and_share_one_decision() -> None:
+    section = single_section("pass", "fail", "pass")
+    backend = RuleBackend(allowed)
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [request.sources for request in backend.requests] == [("fail", "pass")]
+    assert section.proposals[2].dest == section.proposals[4].dest == ("Allowed",)
+    assert section.proposals[2].note == section.proposals[4].note
+
+
+def test_rejected_response_for_one_row_does_not_abort_the_run() -> None:
+    section = single_section("A", "B", "C", "D")
+    backend = RuleBackend(
+        allowed, poison="B", error=WorkbookError("Invalid model proposal batch: boom")
+    )
+
+    summary = ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [section.proposals[row].dest for row in (2, 4, 5)] == [("Allowed",)] * 3
+    assert section.proposals[3].dest == ("",)
+    assert section.proposals[3].note.startswith("unmapped (0%): not evaluated: ")
+    assert summary.failed_decisions == 1
+
+
+def test_repeated_backend_errors_halt_model_calls_but_still_finalize_rows() -> None:
+    sections = [single_section(f"S{index}") for index in range(6)]
+    for index, section in enumerate(sections):
+        section.title = f"Type {index}"
+    backend = RuleBackend(allowed, error=BackendError("Codex mapping process failed."))
+
+    summary = ResolutionEngine(backend).resolve(workbook(*sections), None)
+
+    assert len(backend.requests) == 3
+    assert summary.halted == "Codex mapping process failed."
+    assert all(
+        section.proposals[2].note.startswith("unmapped (0%): not evaluated: ")
+        for section in sections
+    )
+
+
+def test_batches_are_capped_and_ordered_independently_of_the_backend() -> None:
+    sources = [f"source {index:03d}" for index in reversed(range(95))]
+    section = single_section(*sources)
+    backend = RuleBackend(allowed)
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    assert [len(request.sources) for request in backend.requests] == [40, 40, 15]
+    sent = [source for request in backend.requests for source in request.sources]
+    assert sent == sorted(sources)
+
+
+def test_request_carries_column_headers_for_the_stage_being_mapped() -> None:
+    section, row = cascading_section()
+    row.values = ("xq7", "Legacy permit")
+    section.src_cols = [1, 2]
+    section.dst_cols = [3, 4]
+    section.src_headers = ["Permit Type", "Permit Sub Type"]
+    section.dst_headers = ["Permit Type", "Work Class"]
+    backend = RuleBackend(
+        lambda source: MappingDecision(source, "Building", 0.9, "parent")
+        if len(backend.requests) == 1
+        else MappingDecision(source, "Commercial", 0.9, "child")
+    )
+
+    ResolutionEngine(backend).resolve(workbook(section), None)
+
+    parent, child = backend.requests
+    assert parent.source_headers == child.source_headers == ("Permit Type", "Permit Sub Type")
+    assert parent.source_values == (("xq7", "Legacy permit"),)
+    assert (parent.target_header, child.target_header) == ("Permit Type", "Work Class")

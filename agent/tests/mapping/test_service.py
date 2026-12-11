@@ -533,3 +533,11 @@ def test_model_run_with_only_blank_candidates_or_sources_never_calls_backend() -
 
     assert blank_candidates.proposals == {}
     assert blank_sources.proposals == {}
+
+
+def test_model_prompt_explains_the_request_contract() -> None:
+    prompt = build_system_prompt(None)
+
+    for term in ("id", "null", "dependency", "parent", "child", "target_column", "DEFAULT"):
+        assert term in prompt
+    assert "no_good_match" not in prompt

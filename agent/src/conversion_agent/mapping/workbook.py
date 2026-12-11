@@ -110,6 +110,11 @@ def _spec_counts(spec: dict) -> dict[str, dict[str, tuple[int, int]]]:
     return counts_by_tab
 
 
+def _header_text(header, column: int) -> str:
+    value = header[column - 1] if header and column - 1 < len(header) else None
+    return str(value).strip() if value is not None else ""
+
+
 def _parse_visible_tab(
     ws,
     tab: str,
@@ -150,6 +155,8 @@ def _parse_visible_tab(
                 dst_cols=dst_cols,
                 notes_col=notes_col,
                 header_row=i + 2,
+                src_headers=[_header_text(header, column) for column in src_cols],
+                dst_headers=[_header_text(header, column) for column in dst_cols],
             )
             j = i + 2
             while j < len(rows) and "Source DB" not in (rows[j] or ()):

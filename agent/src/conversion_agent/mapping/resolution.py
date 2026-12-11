@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
+from ..core.errors import BackendError, WorkbookError
 from .backends import (
+    MAX_CANDIDATES,
     MappingBatchRequest,
     MappingDecision,
     StructuredMappingBackend,
@@ -25,7 +27,19 @@ from .model import (
 
 MIN_CONFIDENCE = 0.50
 MAX_RATIONALE_LENGTH = 180
+# One batch size for every backend, so which rows are judged together does not
+# depend on the provider that happens to be configured.
+ENGINE_BATCH_SIZE = 40
+MAX_CONSECUTIVE_BACKEND_ERRORS = 3
+# A single poisoned row in a full batch is rejected at most ~7 times in a row
+# while the batch is halved down to it; more than that is a systemic failure.
+MAX_CONSECUTIVE_REJECTIONS = 10
 _Stage = Literal["single", "parent", "child"]
+_UniqueKey = tuple[str, str | None]  # (joined source text, dependency)
+
+
+class _Unevaluated(MappingDecision):
+    """A placeholder for a row the backend could not answer; never persisted."""
 
 
 @dataclass
@@ -98,6 +112,11 @@ class ResolutionEngine:
         self.backend = backend
         self.max_passes = max_passes
         self.token_map = dict(token_map or {})
+        self.batch_size = max(1, min(ENGINE_BATCH_SIZE, int(backend.batch_size)))
+        self._backend_errors = 0
+        self._rejections = 0
+        self._halted: str | None = None
+        self._failed = 0
 
     def resolve(self, model: CrosswalkWorkbook, source_system: str | None) -> ResolutionSummary:
         states = self._seed_states(model, self.token_map)
@@ -123,6 +142,8 @@ class ResolutionEngine:
             partially_mapped,
             unresolved,
             len(reports) < self.max_passes,
+            failed_decisions=self._failed,
+            halted=self._halted,
         )
 
     def _run_pass(
@@ -136,10 +157,23 @@ class ResolutionEngine:
         resolved_cells = 0
         requests = 0
         for section in model.sections:
+            # Rows are grouped by request context, then by identical
+            # (source, dependency): one decision serves every such row.
             groups: dict[
-                tuple[_Stage, tuple[str, ...]],
-                list[tuple[_RowState, int, str | None]],
+                tuple[_Stage, tuple[str, ...], bool],
+                dict[_UniqueKey, list[tuple[_RowState, int]]],
             ] = {}
+
+            def pend(
+                stage: _Stage,
+                candidates: tuple[str, ...],
+                state: _RowState,
+                part_index: int,
+                dependency: str | None,
+            ) -> None:
+                group = groups.setdefault((stage, candidates, dependency is not None), {})
+                group.setdefault((_source(state.row), dependency), []).append((state, part_index))
+
             for state in states:
                 if state.section is not section:
                     continue
@@ -147,13 +181,8 @@ class ResolutionEngine:
                 if len(before) == 1:
                     if before[0] is None and not state.attempted[0]:
                         candidates = tuple(_nonblank_candidates(section.dest_lists[0]))
-                        if not candidates:
-                            continue
-                        key: tuple[_Stage, tuple[str, ...]] = (
-                            "single",
-                            candidates,
-                        )
-                        groups.setdefault(key, []).append((state, 0, None))
+                        if candidates:
+                            pend("single", candidates, state, 0, None)
                     continue
                 parent = _accepted_value(before[0])
                 if parent is None:
@@ -162,46 +191,34 @@ class ResolutionEngine:
                         child = _accepted_value(before[1])
                         if child is not None:
                             candidates = tuple(_parent_candidates_for_child(section, child))
-                        if not candidates:
-                            continue
-                        key = ("parent", candidates)
-                        groups.setdefault(key, []).append((state, 0, child))
+                        if candidates:
+                            pend("parent", candidates, state, 0, child)
                     continue
                 if before[1] is not None or state.last_child_parent == parent:
                     continue
                 candidates = tuple(_child_candidates(section, parent))
-                if not candidates:
-                    continue
-                key = ("child", candidates)
-                groups.setdefault(key, []).append((state, 1, parent))
+                if candidates:
+                    pend("child", candidates, state, 1, parent)
 
-            for (stage, candidates), pending in groups.items():
-                for start in range(0, len(pending), self.backend.batch_size):
-                    batch = pending[start : start + self.backend.batch_size]
-                    request = MappingBatchRequest(
-                        section_key=section.key,
-                        stage=stage,
-                        sources=tuple(_source(state.row) for state, _, _ in batch),
-                        candidates=candidates,
-                        source_system=source_system,
-                        dependencies={
-                            _source(state.row): dependency
-                            for state, _, dependency in batch
-                            if dependency is not None
-                        },
+            for (stage, candidates, _), unique in groups.items():
+                ordered = sorted(unique, key=lambda key: (key[0].casefold(), key[0], key[1] or ""))
+                for batch in self._batches(ordered):
+                    request = self._request(
+                        section, stage, candidates, batch, unique, source_system
                     )
-                    decisions = _validated_decisions(self.backend.map_batch(request), request)
-                    requests += 1
-                    by_source = {decision.source: decision for decision in decisions}
-                    for state, part_index, parent in batch:
-                        decision = by_source[_source(state.row)]
-                        state.decisions[part_index] = decision
-                        state.attempted[part_index] = True
-                        if parent is not None:
-                            state.last_child_parent = parent
-                        if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
-                            state.accepted[part_index] = decision
-                            resolved_cells += 1
+                    decisions, calls = self._ask(request)
+                    requests += calls
+                    for key, decision in zip(batch, decisions):
+                        if isinstance(decision, _Unevaluated):
+                            self._failed += 1
+                        for state, part_index in unique[key]:
+                            state.decisions[part_index] = decision
+                            state.attempted[part_index] = True
+                            if stage == "child":
+                                state.last_child_parent = key[1]
+                            if decision.match is not None and decision.confidence >= MIN_CONFIDENCE:
+                                state.accepted[part_index] = decision
+                                resolved_cells += 1
 
         completed = sum(
             not all(part is not None for part in snapshot[id(state)])
@@ -210,6 +227,103 @@ class ResolutionEngine:
         )
         deferred = sum(any(part is None for part in state.accepted) for state in states)
         return PassReport(number, resolved_cells, completed, deferred, requests)
+
+    def _batches(self, ordered: list[_UniqueKey]) -> list[list[_UniqueKey]]:
+        """Split into bounded batches whose source texts are unique within a batch."""
+        batches: list[list[_UniqueKey]] = []
+        current: list[_UniqueKey] = []
+        seen: set[str] = set()
+        for key in ordered:
+            if len(current) >= self.batch_size or key[0] in seen:
+                batches.append(current)
+                current, seen = [], set()
+            current.append(key)
+            seen.add(key[0])
+        if current:
+            batches.append(current)
+        return batches
+
+    @staticmethod
+    def _request(
+        section: Section,
+        stage: _Stage,
+        candidates: tuple[str, ...],
+        batch: list[_UniqueKey],
+        unique: dict[_UniqueKey, list[tuple[_RowState, int]]],
+        source_system: str | None,
+    ) -> MappingBatchRequest:
+        headers = (
+            tuple(section.src_headers) if len(section.src_headers) == len(section.src_cols) else ()
+        )
+        target_index = 1 if stage == "child" else 0
+        return MappingBatchRequest(
+            section_key=section.key,
+            stage=stage,
+            sources=tuple(source for source, _ in batch),
+            candidates=candidates,
+            source_system=source_system,
+            dependencies={
+                source: dependency for source, dependency in batch if dependency is not None
+            },
+            source_values=tuple(unique[key][0][0].row.values for key in batch) if headers else (),
+            source_headers=headers,
+            target_header=(
+                section.dst_headers[target_index]
+                if target_index < len(section.dst_headers)
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _subset(request: MappingBatchRequest, start: int, stop: int | None) -> MappingBatchRequest:
+        sources = request.sources[start:stop]
+        return replace(
+            request,
+            sources=sources,
+            dependencies={
+                source: request.dependencies[source]
+                for source in sources
+                if source in request.dependencies
+            },
+            source_values=request.source_values[start:stop],
+        )
+
+    @staticmethod
+    def _unevaluated(request: MappingBatchRequest, reason: str) -> tuple[MappingDecision, ...]:
+        rationale = f"not evaluated: {' '.join(reason.split())}"
+        return tuple(_Unevaluated(source, None, 0.0, rationale) for source in request.sources)
+
+    def _ask(self, request: MappingBatchRequest) -> tuple[tuple[MappingDecision, ...], int]:
+        """Answer one request, isolating failures to the rows that cause them.
+
+        Returns the decisions aligned to ``request.sources`` and the number of
+        backend calls spent. Never raises for a backend or response failure.
+        """
+        if self._halted is not None:
+            return self._unevaluated(request, f"model backend stopped: {self._halted}"), 0
+        if len(request.candidates) > MAX_CANDIDATES:
+            reason = f"section exceeds the model candidate limit of {MAX_CANDIDATES}"
+            return self._unevaluated(request, reason), 0
+        try:
+            decisions = _validated_decisions(self.backend.map_batch(request), request)
+        except BackendError as exc:
+            self._backend_errors += 1
+            if self._backend_errors >= MAX_CONSECUTIVE_BACKEND_ERRORS:
+                self._halted = str(exc)
+            return self._unevaluated(request, str(exc)), 1
+        except WorkbookError as exc:
+            self._rejections += 1
+            if self._rejections >= MAX_CONSECUTIVE_REJECTIONS:
+                self._halted = str(exc)
+            if len(request.sources) == 1 or self._halted is not None:
+                return self._unevaluated(request, str(exc)), 1
+            middle = len(request.sources) // 2
+            left, left_calls = self._ask(self._subset(request, 0, middle))
+            right, right_calls = self._ask(self._subset(request, middle, None))
+            return left + right, left_calls + right_calls + 1
+        self._backend_errors = 0
+        self._rejections = 0
+        return decisions, 1
 
     @staticmethod
     def _seed_states(
