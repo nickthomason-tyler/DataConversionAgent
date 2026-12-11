@@ -25,6 +25,7 @@ class ProposalInput(BaseModel):
     dest: tuple[str, ...] | None
     confidence: float = Field(default=0.7, ge=0, le=1)
     rationale: str = ""
+    flag: str | None = Field(default=None, min_length=1, max_length=60)
 
 
 class ProposalDocument(BaseModel):

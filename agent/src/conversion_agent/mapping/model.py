@@ -19,6 +19,23 @@ class SourceRow:
     row_idx: int  # 1-based row in the visible tab
     values: tuple[str, ...]  # source cell values, one per source column
     existing: tuple[str, ...]  # current destination cell values ("" if empty)
+    # XML-level occupancy is independent from the data-only value.  In
+    # particular, formulas without a cached value and empty inline strings
+    # both load as ``None`` through openpyxl but remain protected cells.
+    existing_occupied: tuple[bool, ...] = ()
+    existing_formulas: tuple[bool, ...] = ()
+
+    def destination_is_occupied(self, index: int) -> bool:
+        stored = index < len(self.existing) and self.existing[index] != ""
+        occupied = index < len(self.existing_occupied) and self.existing_occupied[index]
+        return stored or occupied or self.destination_is_formula(index)
+
+    def destination_is_formula(self, index: int) -> bool:
+        return index < len(self.existing_formulas) and self.existing_formulas[index]
+
+    def has_occupied_destination(self) -> bool:
+        count = max(len(self.existing), len(self.existing_occupied), len(self.existing_formulas))
+        return any(self.destination_is_occupied(index) for index in range(count))
 
 
 @dataclass
@@ -43,6 +60,8 @@ class Section:
         default_factory=dict
     )  # dest col1 value -> valid col2 values
     proposals: dict[int, Proposal] = field(default_factory=dict)  # row_idx -> proposal
+    src_headers: list[str] = field(default_factory=list)  # header text per source column
+    dst_headers: list[str] = field(default_factory=list)  # header text per dest column
 
     @property
     def key(self) -> str:
@@ -53,7 +72,7 @@ class Section:
         return [
             r
             for r in self.rows
-            if r.row_idx not in self.proposals and not any(v.strip() for v in r.existing)
+            if r.row_idx not in self.proposals and not r.has_occupied_destination()
         ]
 
 
@@ -68,6 +87,32 @@ class CrosswalkWorkbook:
             if s.tab == tab and s.title == title:
                 return s
         return None
+
+
+@dataclass(frozen=True)
+class PassReport:
+    number: int
+    resolved_cells: int
+    completed_rows: int
+    deferred_rows: int
+    backend_requests: int
+    # Rows not asked this pass because a related section had not decided yet.
+    held_rows: int = 0
+
+
+@dataclass(frozen=True)
+class ResolutionSummary:
+    passes: tuple[PassReport, ...]
+    fully_mapped_rows: int
+    partially_mapped_rows: int
+    unresolved_rows: int
+    stopped_early: bool
+    failed_decisions: int = 0
+    halted: str | None = None
+    ledger_hits: int = 0
+    live_decisions: int = 0
+    # (section, related section) pairs whose decisions were carried across.
+    links: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)

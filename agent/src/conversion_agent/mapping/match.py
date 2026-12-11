@@ -14,8 +14,9 @@ a small YAML a consultant confirms once per client.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
-from .model import Proposal, Section
+from .model import Proposal, Section, SourceRow
 
 # Domain abbreviation expansions common in legacy permitting systems
 # (incl. New World Permitting). Deterministic, token-level, applied at the
@@ -52,6 +53,20 @@ _WS = re.compile(r"\s+")
 _ORDER_PREFIX = re.compile(r"^\d+[a-z]{0,4}$")  # sort/code tokens like 1, 1c, 330
 
 LEVELS = {1: "exact", 2: "normalized", 3: "abbrev"}
+
+
+@dataclass(frozen=True)
+class DeterministicPart:
+    """One destination value resolved without a model-assisted match."""
+
+    value: str
+    method: str
+    confidence: float = 1.0
+
+
+def _nonblank_candidates(candidates: list[str]) -> list[str]:
+    """Retain exact configured values while excluding blank placeholders."""
+    return [candidate for candidate in candidates if candidate.strip()]
 
 
 class Matcher:
@@ -92,7 +107,7 @@ class Matcher:
             return None
         for level in range(1, max_level + 1):
             idx: dict[str, list[str]] = {}
-            for c in candidates:
+            for c in _nonblank_candidates(candidates):
                 idx.setdefault(self.norm(c, level), []).append(c)
             hits = set(idx.get(self.norm(value, level), []))
             if len(hits) == 1:
@@ -130,60 +145,94 @@ class Matcher:
         return None
 
 
+def _child_candidates(section: Section, parent: str) -> list[str]:
+    """Return the exact configured child pool for an accepted parent."""
+    if section.cascade:
+        return _nonblank_candidates(section.cascade.get(parent, []))
+    candidates = section.dest_lists[1] if len(section.dest_lists) > 1 else []
+    return _nonblank_candidates(candidates)
+
+
+def resolve_row_parts(
+    section: Section,
+    row: SourceRow,
+    token_map: dict[str, str] | None = None,
+    *,
+    max_level: int = 3,
+) -> tuple[DeterministicPart | None, ...]:
+    """Resolve each deterministic destination part without materializing a proposal.
+
+    The returned tuple is aligned to ``section.dst_cols``. A two-column
+    child is matched only against the resolved parent's cascade pool.
+    """
+    n_dst = len(section.dst_cols)
+    unresolved = (None,) * n_dst
+    if not section.dest_lists:
+        return unresolved
+
+    matcher = Matcher(token_map)
+    if section.title.lower() in {"users"}:
+        max_level = 1
+
+    src = [value for value in row.values if value]
+    if not src:
+        return unresolved
+
+    if n_dst == 1:
+        match = matcher.match_first([" ".join(src), *src], section.dest_lists[0], max_level)
+        if not match:
+            return unresolved
+        return (DeterministicPart(*match),)
+
+    if n_dst != 2 or len(section.dest_lists) < 2:
+        return unresolved
+
+    lead = src[:-1] if len(src) > 1 else src
+    parent = matcher.match_first([" ".join(lead), *reversed(src)], section.dest_lists[0], max_level)
+    if not parent:
+        return unresolved
+
+    parent_part = DeterministicPart(*parent)
+    pool = _child_candidates(section, parent_part.value)
+    child: tuple[str, str] | None
+    if len(pool) == 1:
+        child = (pool[0], "cascade-single")
+    else:
+        child = matcher.match_first(
+            [src[-1], " ".join(src)], pool, max_level
+        ) or matcher.match_subset(" ".join(src), pool)
+    if not child:
+        return (parent_part, None)
+    if child[0] not in pool:
+        return (parent_part, None)
+    return (parent_part, DeterministicPart(*child))
+
+
 def run(section: Section, max_level: int = 3, token_map: dict[str, str] | None = None) -> None:
     """Populate section.proposals with deterministic matches."""
     if not section.dest_lists:
         return
-    matcher = Matcher(token_map)
-    # Identifier-like sections get exact/case-fold matching only.
-    if section.title.lower() in {"users"}:
-        max_level = 1
-
-    n_dst = len(section.dst_cols)
     for row in section.rows:
-        if any(v.strip() for v in row.existing):
-            continue  # already mapped by a human — never overwrite
-        src = [v for v in row.values if v]
-        if not src:
+        if row.has_occupied_destination() or row.row_idx in section.proposals:
+            continue  # already mapped by a human or settled by a stronger lane
+        parts = resolve_row_parts(section, row, token_map, max_level=max_level)
+        if not parts or any(part is None for part in parts):
             continue
 
-        if n_dst == 1:
-            m = matcher.match_first([" ".join(src), *src], section.dest_lists[0], max_level)
-            if m:
-                section.proposals[row.row_idx] = Proposal(
-                    dest=(m[0],), method=m[1], confidence=1.0, note=f"auto ({m[1]})"
-                )
-            continue
-
-        if n_dst == 2 and len(section.dest_lists) >= 2:
-            # Column 1: joined leading source columns first, then each column.
-            lead = src[:-1] if len(src) > 1 else src
-            m1 = matcher.match_first(
-                [" ".join(lead), *reversed(src)], section.dest_lists[0], max_level
-            )
-            if not m1:
-                continue
-            pool = section.cascade.get(m1[0]) or section.dest_lists[1]
-            m2: tuple[str, str] | None
-            if len(pool) == 1:
-                m2 = (pool[0], "cascade-single")  # only one valid pairing exists
-            else:
-                m2 = matcher.match_first(
-                    [src[-1], " ".join(src)], pool, max_level
-                ) or matcher.match_subset(" ".join(src), pool)
-            if not m2:
-                continue
-            if section.cascade and m2[0] not in section.cascade.get(m1[0], [m2[0]]):
-                continue
-            method = m1[1] if m1[1] == m2[1] else f"{m1[1]}+{m2[1]}"
-            section.proposals[row.row_idx] = Proposal(
-                dest=(m1[0], m2[0]), method=method, confidence=1.0, note=f"auto ({method})"
-            )
+        resolved = tuple(part for part in parts if part is not None)
+        methods = [part.method for part in resolved]
+        method = methods[0] if len(set(methods)) == 1 else "+".join(methods)
+        section.proposals[row.row_idx] = Proposal(
+            dest=tuple(part.value for part in resolved),
+            method=method,
+            confidence=1.0,
+            note=f"auto ({method})",
+        )
 
 
 def stats(section: Section) -> dict:
     total = len(section.rows)
-    pre = sum(1 for r in section.rows if any(v.strip() for v in r.existing))
+    pre = sum(1 for r in section.rows if r.has_occupied_destination())
     auto = len(section.proposals)
     return {
         "section": section.key,

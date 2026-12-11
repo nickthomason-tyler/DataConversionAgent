@@ -83,3 +83,18 @@ def test_backend_factory_construction_failure_is_typed(monkeypatch, tmp_path) ->
         factory.create()
 
     assert isinstance(raised.value.__cause__, RuntimeError)
+
+
+def test_guidance_backend_rejects_codex_before_client_construction(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(
+        backends.anthropic,
+        "Anthropic",
+        lambda: pytest.fail("codex guidance must not create an Anthropic client"),
+    )
+    factory = AnthropicBackendFactory(AppSettings(projects_root=tmp_path, backend="codex"))
+
+    with pytest.raises(
+        BackendError,
+        match=r"The codex backend is supported only by conversion-map\.",
+    ):
+        factory.create()

@@ -57,3 +57,37 @@ def test_parses_backend_retries_and_normalizes_backend_and_model(tmp_path: Path)
     assert settings.backend == "bedrock"
     assert settings.model == "model-id"
     assert settings.backend_retries == 3
+
+
+def test_settings_accept_codex_and_reject_passes_outside_one_through_five(
+    tmp_path: Path,
+) -> None:
+    settings = AppSettings.from_sources(
+        projects_root=tmp_path,
+        environ={
+            "CONVERSION_AGENT_BACKEND": "codex",
+            "CONVERSION_AGENT_MODEL": "gpt-5.6-sol",
+            "CONVERSION_AGENT_CODEX_EXECUTABLE": (
+                "/Applications/ChatGPT.app/Contents/Resources/codex"
+            ),
+            "CONVERSION_AGENT_MAPPING_MAX_PASSES": "5",
+        },
+    )
+
+    assert settings.backend == "codex"
+    assert settings.model == "gpt-5.6-sol"
+    assert settings.codex_executable == Path("/Applications/ChatGPT.app/Contents/Resources/codex")
+    assert settings.mapping_max_passes == 5
+    with pytest.raises(SettingsError, match="mapping_max_passes"):
+        AppSettings(projects_root=tmp_path, mapping_max_passes=6)
+    with pytest.raises(SettingsError, match="mapping_max_passes"):
+        AppSettings(projects_root=tmp_path, mapping_max_passes=0)
+
+
+def test_settings_preserve_global_backend_and_model_defaults(tmp_path: Path) -> None:
+    settings = AppSettings.from_sources(projects_root=tmp_path, environ={})
+
+    assert settings.backend == "anthropic"
+    assert settings.model == "claude-opus-4-8"
+    assert settings.codex_executable is None
+    assert settings.mapping_max_passes == 5

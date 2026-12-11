@@ -44,7 +44,7 @@ def apply_typed(model, proposals: ProposalDocument) -> ProposalApplicationReport
             continue
 
         for row in rows:
-            if any(value.strip() for value in row.existing) or row.row_idx in section.proposals:
+            if row.has_occupied_destination() or row.row_idx in section.proposals:
                 rejected.append(ProposalRejection(proposal.source, "already mapped"))
                 continue
 
@@ -53,7 +53,7 @@ def apply_typed(model, proposals: ProposalDocument) -> ProposalApplicationReport
                     dest=tuple("" for _ in section.dst_cols),
                     method="llm",
                     confidence=proposal.confidence,
-                    note=f"NO GOOD MATCH — {proposal.rationale[:180]}",
+                    note=f"{proposal.flag or 'NO GOOD MATCH'} — {proposal.rationale[:250]}",
                 )
                 no_match.append(proposal)
                 continue

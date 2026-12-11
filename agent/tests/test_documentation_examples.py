@@ -72,6 +72,19 @@ def test_readmes_document_external_projects_and_offline_tests() -> None:
     assert "agent/src/conversion_agent/resources/data/" in root_readme
 
 
+def test_readme_documents_codex_multipass_mapping() -> None:
+    text = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "--backend codex" in text
+    assert "--max-passes 5" in text
+    assert "confidence >= 50%" in text
+    assert "CONVERSION_AGENT_CODEX_EXECUTABLE" in text
+    assert "tool-disabled structured inference" in text
+    assert "sanitized subprocess environment" in text
+    assert "codex features list" in text
+    assert "plugins" in text and "remote_plugin" in text
+    assert "CONVERSION_AGENT_LIVE_CODEX_SECURITY=1" in text
+
+
 def test_eval_runner_opens_a_fresh_service_session_per_question(
     monkeypatch, tmp_path: Path
 ) -> None:

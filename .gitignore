@@ -11,3 +11,4 @@ agent/evals/results.md
 .ruff_cache/
 build/
 dist/
+.venv/

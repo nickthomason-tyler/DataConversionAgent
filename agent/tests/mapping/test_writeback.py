@@ -72,6 +72,43 @@ def _crosswalk(
     return path, CrosswalkWorkbook(path=str(path), spec={"modules": {}}, sections=[section])
 
 
+def _two_column_crosswalk(
+    tmp_path: Path,
+    *,
+    proposal: Proposal,
+    existing_dest: tuple[str, str] = ("", ""),
+    existing_note: str = "",
+) -> tuple[Path, CrosswalkWorkbook]:
+    path = tmp_path / "two-column-crosswalk.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Permits"
+    sheet["A1"] = "Type"
+    sheet["A3"] = "Legacy type"
+    sheet["B3"] = existing_dest[0] or None
+    sheet["C3"] = existing_dest[1] or None
+    sheet["D3"] = existing_note or None
+    hidden = book.create_sheet("Permits Hidden")
+    hidden.sheet_state = "hidden"
+    hidden["A1"] = "keep hidden"
+    lookup = book.create_sheet("LookupSpec")
+    lookup["A1"] = "spec"
+    book.save(path)
+    book.close()
+
+    section = Section(
+        tab="Permits",
+        title="Type",
+        src_cols=[1],
+        dst_cols=[2, 3],
+        notes_col=4,
+        header_row=2,
+        rows=[SourceRow(row_idx=3, values=("Legacy type",), existing=existing_dest)],
+        proposals={3: proposal},
+    )
+    return path, CrosswalkWorkbook(path=str(path), spec={"modules": {}}, sections=[section])
+
+
 def _rewrite_package(path: Path, mutate) -> None:
     staged = path.with_suffix(".staged.xlsx")
     with zipfile.ZipFile(path) as source, zipfile.ZipFile(staged, "w") as target:
@@ -108,9 +145,10 @@ def _replace_destination_with_stale_content(path: Path, kind: str) -> None:
         else:
             cell.set("t", "inlineStr")
             inline = etree.SubElement(cell, f"{{{writeback.NS_MAIN}}}is")
-            text = etree.SubElement(inline, f"{{{writeback.NS_MAIN}}}t")
-            text.text = "   " if kind == "whitespace" else "human value"
-            text.set(f"{{{writeback.NS_XML}}}space", "preserve")
+            if kind != "empty-inline":
+                text = etree.SubElement(inline, f"{{{writeback.NS_MAIN}}}t")
+                text.text = "   " if kind == "whitespace" else "human value"
+                text.set(f"{{{writeback.NS_XML}}}space", "preserve")
         return etree.tostring(root, xml_declaration=True, encoding="UTF-8")
 
     _rewrite_package(path, mutate)
@@ -123,7 +161,7 @@ def test_write_refuses_input_as_output(tmp_path: Path) -> None:
         writeback.write(model, str(path))
 
 
-@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace"])
+@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace", "empty-inline"])
 def test_write_fails_on_stale_occupied_destination_cells(tmp_path: Path, stale_kind: str) -> None:
     source, model = _crosswalk(tmp_path)
     output = tmp_path / "out.xlsx"
@@ -135,7 +173,7 @@ def test_write_fails_on_stale_occupied_destination_cells(tmp_path: Path, stale_k
     assert not output.exists()
 
 
-@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace"])
+@pytest.mark.parametrize("stale_kind", ["value", "formula", "whitespace", "empty-inline"])
 def test_overwrite_explicitly_replaces_stale_destination_cells(
     tmp_path: Path, stale_kind: str
 ) -> None:
@@ -179,6 +217,51 @@ def test_write_preserves_human_no_good_match_note_without_overwrite(tmp_path: Pa
 
     assert _cell_text(output, "C3") == "human review"
     assert report.as_dict() == {"auto": 0, "llm": 0}
+    assert report.note_cells == 0
+
+
+def test_write_partial_model_proposal_writes_only_accepted_destination(tmp_path: Path) -> None:
+    _, model = _two_column_crosswalk(
+        tmp_path,
+        proposal=Proposal(
+            dest=("Building", ""),
+            method="llm-parent",
+            confidence=0.4,
+            note="parent mapped (80%); child unmapped (40%): qualifier unclear",
+        ),
+    )
+    output = tmp_path / "out.xlsx"
+
+    report = writeback.write(model, str(output))
+
+    assert _cell_text(output, "B3") == "Building"
+    assert _cell_text(output, "C3") == ""
+    assert report.deterministic_rows == 0
+    assert report.model_rows == 1
+    assert report.destination_cells == 1
+    assert report.note_cells == 1
+
+
+def test_write_partial_row_preserves_preexisting_destination_and_note(tmp_path: Path) -> None:
+    _, model = _two_column_crosswalk(
+        tmp_path,
+        existing_dest=("Building", ""),
+        existing_note="human review",
+        proposal=Proposal(
+            dest=("", "Commercial"),
+            method="llm",
+            confidence=0.8,
+            note="mapped (80%): dependency-aware match",
+        ),
+    )
+    output = tmp_path / "out.xlsx"
+
+    report = writeback.write(model, str(output))
+
+    assert _cell_text(output, "B3") == "Building"
+    assert _cell_text(output, "C3") == "Commercial"
+    assert _cell_text(output, "D3") == "human review"
+    assert report.destination_cells == 1
     assert report.note_cells == 0
 
 

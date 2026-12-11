@@ -53,6 +53,24 @@ def test_accepts_valid_proposal_and_rejects_already_mapped_source() -> None:
     assert rejected.rejected[0].reason == "already mapped"
 
 
+def test_rejects_proposal_for_physically_occupied_destination_without_a_value() -> None:
+    model = _model()
+    model.sections[0].rows[0].existing_occupied = (True,)
+    proposal = validate_proposal_document(
+        {
+            "proposals": [
+                {"tab": "Permits", "section": "Type", "source": ["Known"], "dest": ["Allowed"]}
+            ]
+        }
+    )
+
+    report = apply_typed(model, proposal)
+
+    assert report.accepted == ()
+    assert report.rejected[0].reason == "already mapped"
+    assert model.sections[0].proposals == {}
+
+
 def test_validate_proposals_parses_the_external_payload_before_applying_it() -> None:
     report = validate_proposals(
         _model(),
@@ -80,3 +98,37 @@ def test_legacy_apply_accepts_a_list_of_dicts_and_returns_legacy_report_shape() 
         "no_good_match": 0,
         "rejected": [(["Unknown"], "unknown source row")],
     }
+
+
+def test_null_proposal_flag_replaces_the_default_note_prefix() -> None:
+    model = _model()
+    proposals = validate_proposal_document(
+        {
+            "proposals": [
+                {
+                    "tab": "Permits",
+                    "section": "Type",
+                    "source": ["Known"],
+                    "dest": None,
+                    "flag": "USER INPUT NEEDED",
+                    "rationale": "fee matched; template choice needs a decision",
+                }
+            ]
+        }
+    )
+
+    apply_typed(model, proposals)
+
+    note = model.sections[0].proposals[2].note
+    assert note == "USER INPUT NEEDED — fee matched; template choice needs a decision"
+
+
+def test_null_proposal_without_flag_keeps_the_default_note_prefix() -> None:
+    model = _model()
+    proposals = validate_proposal_document(
+        {"proposals": [{"tab": "Permits", "section": "Type", "source": ["Known"], "dest": None}]}
+    )
+
+    apply_typed(model, proposals)
+
+    assert model.sections[0].proposals[2].note.startswith("NO GOOD MATCH — ")

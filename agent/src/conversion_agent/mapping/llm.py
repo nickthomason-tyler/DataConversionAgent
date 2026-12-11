@@ -8,141 +8,56 @@ proposed. Requires ANTHROPIC_API_KEY (or an `ant auth login` profile).
 
 from __future__ import annotations
 
-import math
-from collections.abc import Mapping
-from typing import Any
-
 import anthropic
 
 from .. import backend
 from ..core.errors import WorkbookError
-from ..guidance.backends import run_with_retries
-from .model import Proposal, Section
+from .backends import AnthropicMappingBackend, MappingBatchRequest
+from .model import Proposal, Section, SourceRow
 
 BATCH = 40
 MAX_BATCH = 40
-MAX_CANDIDATES = 500
 MIN_CONFIDENCE = 0.5  # below this we leave the row for a human
 
 
 def build_system_prompt(source_system: str | None) -> str:
     """Build project-aware, source-neutral instructions for the model lane."""
     source = source_system.strip() if source_system and source_system.strip() else "a legacy system"
-    return f"""You map legacy lookup values from {source} to configured EPL values.
+    return f"""You map legacy lookup values from {source} to configured EPL (EnerGov / Enterprise
+Permitting & Licensing) values during a data conversion. A consultant reviews every answer.
+
+Each request is a JSON object:
+- section: the lookup being mapped, as module::lookup.
+- stage: "single" maps to the lookup's only destination column. "parent" maps to the first of
+  two destination columns. "child" maps to the second column, within the parent already chosen.
+- target_column: the header of the destination column you are choosing a value for.
+- items: the rows to map. Each has an id and a source. A source is text, or an object of
+  source column header -> legacy value; read all of its columns together. Legacy codes are
+  often abbreviations or sort-order prefixes, and the description columns carry the meaning.
+- dependency (on an item, when present): in stage "child" it is the parent destination value
+  already chosen for that row, so pick the child that fits both the source and that parent. In
+  stage "parent" it is a child value already fixed for that row, so pick a compatible parent.
+- related_section and related (on an item, when present): the same legacy record was already
+  mapped in related_section, and related gives that result as destination column -> value, with
+  null where no match was found there. Treat it as evidence of what the legacy record is, and
+  keep your answer consistent with it. It is context, not a candidate: it does not replace
+  reading the source, and match must still come from candidates.
+- candidates: the complete list of allowed values for target_column.
 
 Rules:
-- Choose destination values ONLY from the provided candidate list.
-- Expand abbreviations and reason about the source meaning without assuming a specific vendor.
-- If no candidate is a faithful semantic match, use no_good_match.
-- Report calibrated confidence: 0.9+ only when the meaning is unambiguous.
+- Return exactly one mapping per item, identified by its id.
+- match must be copied exactly from candidates, or be null. Never invent or alter a value.
+- Use null when no candidate is a faithful semantic match. A wrong mapping costs more than null.
+- Judge each item on its own meaning: the same source must receive the same answer whatever
+  other items share the request.
+- A source value of DEFAULT is the fallback for legacy records with no specific value. Choose a
+  candidate for it only when one is clearly a generic catch-all (for example Other, General,
+  Unknown); otherwise use null so a consultant chooses the default.
+- confidence is the probability that a consultant would choose your match: 0.9 or more only
+  when the meaning is unambiguous, about 0.5 for a plausible best guess. For null, report the
+  confidence of the best candidate you rejected.
+- rationale: one short sentence naming the evidence, such as the words that matched.
 """
-
-
-def _schema(candidates: list[str]) -> dict:
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["mappings"],
-        "properties": {
-            "mappings": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["source", "match", "confidence", "rationale"],
-                    "properties": {
-                        "source": {"type": "string"},
-                        "match": {
-                            "anyOf": [
-                                {"type": "string", "enum": candidates},
-                                {"type": "null"},
-                            ],
-                            "description": "Chosen destination value, or null for no_good_match",
-                        },
-                        "confidence": {"type": "number"},
-                        "rationale": {"type": "string"},
-                    },
-                },
-            }
-        },
-    }
-
-
-def _as_mapping(value: object) -> Mapping[str, Any] | None:
-    if isinstance(value, Mapping):
-        return value
-    model_dump = getattr(value, "model_dump", None)
-    if callable(model_dump):
-        dumped = model_dump()
-        return dumped if isinstance(dumped, Mapping) else None
-    return None
-
-
-def _validate_batch_result(
-    result: object,
-    *,
-    expected_sources: list[str],
-    candidates: list[str],
-    section_key: str,
-) -> list[Mapping[str, Any]]:
-    """Validate one complete backend response without mutating the section."""
-    document = _as_mapping(result)
-    if document is None or set(document) != {"mappings"}:
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: expected a mappings object"
-        )
-    mappings = document["mappings"]
-    if not isinstance(mappings, list) or len(mappings) != len(expected_sources):
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: expected exactly "
-            f"{len(expected_sources)} mappings"
-        )
-
-    validated: list[Mapping[str, Any]] = []
-    sources: list[str] = []
-    required = {"source", "match", "confidence", "rationale"}
-    for index, item in enumerate(mappings):
-        mapping = _as_mapping(item)
-        if mapping is None or set(mapping) != required:
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: mapping {index} has "
-                "invalid fields"
-            )
-        source = mapping["source"]
-        match = mapping["match"]
-        confidence = mapping["confidence"]
-        rationale = mapping["rationale"]
-        if not isinstance(source, str):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: source must be text"
-            )
-        if match is not None and (not isinstance(match, str) or match not in candidates):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: destination {match!r} "
-                "is not in the bounded candidate list"
-            )
-        if (
-            isinstance(confidence, bool)
-            or not isinstance(confidence, (int, float))
-            or not math.isfinite(float(confidence))
-            or not 0 <= float(confidence) <= 1
-        ):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: confidence must be in [0, 1]"
-            )
-        if not isinstance(rationale, str):
-            raise WorkbookError(
-                f"Invalid model proposal batch for {section_key}: rationale must be text"
-            )
-        sources.append(source)
-        validated.append(mapping)
-
-    if len(set(sources)) != len(sources) or set(sources) != set(expected_sources):
-        raise WorkbookError(
-            f"Invalid model proposal batch for {section_key}: response sources must be "
-            "the exact unique pending sources"
-        )
-    return validated
 
 
 def run(
@@ -156,18 +71,24 @@ def run(
     """Propose mappings for rows Lane 1 left unmatched (single-dest sections)."""
     if not section.dest_lists or len(section.dst_cols) != 1:
         return  # multi-column sections need the two-stage flow; see cli notes
-    candidates = section.dest_lists[0]
-    if len(candidates) > MAX_CANDIDATES:
-        raise WorkbookError(
-            f"Section {section.key} exceeds the model candidate limit of {MAX_CANDIDATES}"
-        )
-    if not candidates or any(not isinstance(candidate, str) for candidate in candidates):
+    configured_candidates = section.dest_lists[0]
+    if any(not isinstance(candidate, str) for candidate in configured_candidates):
         raise WorkbookError(f"Section {section.key} has an invalid model candidate list")
+    candidates = [candidate for candidate in configured_candidates if candidate.strip()]
+    if not candidates:
+        return
     if not 1 <= BATCH <= MAX_BATCH:
         raise WorkbookError(f"Configured model batch limit must be between 1 and {MAX_BATCH}")
 
-    pending = list(section.unmatched)
-    pending_sources = [" | ".join(value for value in row.values if value) for row in pending]
+    pending_with_sources: list[tuple[SourceRow, str]] = []
+    for row in section.unmatched:
+        if any(not isinstance(value, str) for value in row.values):
+            raise WorkbookError(f"Section {section.key} has an invalid pending source")
+        source = " | ".join(value.strip() for value in row.values if value.strip())
+        if source:
+            pending_with_sources.append((row, source))
+    pending = [row for row, _ in pending_with_sources]
+    pending_sources = [source for _, source in pending_with_sources]
     if len(set(pending_sources)) != len(pending_sources):
         raise WorkbookError(f"Section {section.key} must have unique pending sources")
     if not pending:
@@ -175,47 +96,36 @@ def run(
 
     client = client or backend.make_client()
     model_id = model_id or backend.model_id()
+    mapping_backend = AnthropicMappingBackend(
+        client=client,
+        model_id=model_id,
+        retries=retries,
+        batch_size=BATCH,
+    )
     staged: dict[int, Proposal] = {}
     for start in range(0, len(pending), BATCH):
         batch = pending[start : start + BATCH]
         sources = pending_sources[start : start + BATCH]
-        response = run_with_retries(
-            lambda: client.messages.parse(
-                model=model_id,
-                max_tokens=16000,
-                system=build_system_prompt(source_system),
-                output_config={"format": {"type": "json_schema", "schema": _schema(candidates)}},
-                messages=[
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Section: {section.key}\n"
-                            f"Candidate destination values:\n"
-                            + "\n".join(f"- {c}" for c in candidates)
-                            + "\n\nMap each legacy value (return one entry per value, in order):\n"
-                            + "\n".join(f"- {s}" for s in sources)
-                        ),
-                    }
-                ],
-            ),
-            retries=retries,
+        decisions = mapping_backend.map_batch(
+            MappingBatchRequest(
+                section_key=section.key,
+                stage="single",
+                sources=tuple(sources),
+                candidates=tuple(candidates),
+                source_system=source_system,
+                dependencies={},
+            )
         )
-        mappings = _validate_batch_result(
-            response.parsed_output,
-            expected_sources=sources,
-            candidates=candidates,
-            section_key=section.key,
-        )
-        by_source = {mapping["source"]: mapping for mapping in mappings}
+        by_source = {decision.source: decision for decision in decisions}
         for row, source in zip(batch, sources):
-            m = by_source.get(source)
-            if m is None or m["match"] is None or float(m["confidence"]) < MIN_CONFIDENCE:
+            decision = by_source.get(source)
+            if decision is None or decision.match is None or decision.confidence < MIN_CONFIDENCE:
                 continue
-            confidence = float(m["confidence"])
+            confidence = decision.confidence
             staged[row.row_idx] = Proposal(
-                dest=(m["match"],),
+                dest=(decision.match,),
                 method="llm",
                 confidence=confidence,
-                note=f"proposed ({confidence:.0%}): {m['rationale'][:160]}",
+                note=f"proposed ({confidence:.0%}): {decision.rationale[:160]}",
             )
     section.proposals.update(staged)
