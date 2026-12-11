@@ -53,7 +53,7 @@ def apply_typed(model, proposals: ProposalDocument) -> ProposalApplicationReport
                     dest=tuple("" for _ in section.dst_cols),
                     method="llm",
                     confidence=proposal.confidence,
-                    note=f"NO GOOD MATCH — {proposal.rationale[:180]}",
+                    note=f"{proposal.flag or 'NO GOOD MATCH'} — {proposal.rationale[:250]}",
                 )
                 no_match.append(proposal)
                 continue

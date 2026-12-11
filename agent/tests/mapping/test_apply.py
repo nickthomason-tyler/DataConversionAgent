@@ -98,3 +98,41 @@ def test_legacy_apply_accepts_a_list_of_dicts_and_returns_legacy_report_shape() 
         "no_good_match": 0,
         "rejected": [(["Unknown"], "unknown source row")],
     }
+
+
+def test_null_proposal_flag_replaces_the_default_note_prefix() -> None:
+    model = _model()
+    proposals = validate_proposal_document(
+        {
+            "proposals": [
+                {
+                    "tab": "Permits",
+                    "section": "Type",
+                    "source": ["Known"],
+                    "dest": None,
+                    "flag": "USER INPUT NEEDED",
+                    "rationale": "fee matched; template choice needs a decision",
+                }
+            ]
+        }
+    )
+
+    apply_typed(model, proposals)
+
+    note = model.sections[0].proposals[2].note
+    assert note == "USER INPUT NEEDED — fee matched; template choice needs a decision"
+
+
+def test_null_proposal_without_flag_keeps_the_default_note_prefix() -> None:
+    model = _model()
+    proposals = validate_proposal_document(
+        {
+            "proposals": [
+                {"tab": "Permits", "section": "Type", "source": ["Known"], "dest": None}
+            ]
+        }
+    )
+
+    apply_typed(model, proposals)
+
+    assert model.sections[0].proposals[2].note.startswith("NO GOOD MATCH — ")
